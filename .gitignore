@@ -1,0 +1,21 @@
+
+# Môi trường Python
+.venv/
+venv/
+env/
+
+# Cache và file Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# File cấu hình cá nhân
+.env
+.env.*
+
+# Nhật ký
+logs/
+
+# File tạm
+.DS_Store
+Thumbs.db

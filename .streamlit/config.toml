@@ -1,0 +1,41 @@
+[theme]
+base = "light"
+primaryColor = "#DB2777"
+linkColor = "#BE185D"
+baseRadius = "0.6rem"
+buttonRadius = "0.6rem"
+paddingTop = "1.25rem"
+paddingBottom = "2rem"
+showWidgetBorder = true
+
+[theme.light]
+primaryColor = "#DB2777"
+backgroundColor = "#FFF5F8"
+secondaryBackgroundColor = "#FCE7F3"
+textColor = "#3B0A24"
+borderColor = "#F9A8D4"
+linkColor = "#BE185D"
+
+[theme.light.sidebar]
+backgroundColor = "#FDF2F8"
+secondaryBackgroundColor = "#FCE7F3"
+textColor = "#3B0A24"
+borderColor = "#F9A8D4"
+primaryColor = "#DB2777"
+linkColor = "#BE185D"
+
+[theme.dark]
+primaryColor = "#DB2777"
+backgroundColor = "#1A0B14"
+secondaryBackgroundColor = "#2B1221"
+textColor = "#FDF2F8"
+borderColor = "#6B214A"
+linkColor = "#F472B6"
+
+[theme.dark.sidebar]
+backgroundColor = "#140810"
+secondaryBackgroundColor = "#2B1221"
+textColor = "#FDF2F8"
+borderColor = "#6B214A"
+primaryColor = "#DB2777"
+linkColor = "#F472B6"

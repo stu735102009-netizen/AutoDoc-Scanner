@@ -1,0 +1,9 @@
+[project]
+name = "autodoc-scanner"
+version = "1.0.0"
+description = "Ứng dụng quét tài liệu tự động với OpenCV, Tesseract OCR, ReportLab PDF và Streamlit"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
