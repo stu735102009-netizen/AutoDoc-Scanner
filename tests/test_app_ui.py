@@ -31,12 +31,24 @@ def test_scan_page_with_sample_and_pdf_generation() -> None:
     assert at.session_state["scan_loaded"] is not None
     assert at.session_state["scan_detection"].found is True
 
-    # Run quick OCR from preview strip
+    # Run quick OCR from preview strip (defaults to auto hybrid mode)
     at.button(key="quick_ocr_btn").click().run()
     assert not at.exception
     assert at.session_state["scan_ocr_result"] is not None
     assert at.session_state["scan_ocr_result"].word_count >= 10
+    assert len(at.session_state["scan_ocr_result"].lines) >= 3
     assert at.session_state["studio_step"] == "3. OCR & Dịch"
+    assert len(at.dataframe) >= 1  # Line-by-line word counter table rendered
+
+    # Switch OCR mode across auto, standard, handwriting, and math cleanly without errors
+    at.segmented_control(key="ocr_mode").set_value("standard").run()
+    assert not at.exception
+    at.segmented_control(key="ocr_mode").set_value("handwriting").run()
+    assert not at.exception
+    at.segmented_control(key="ocr_mode").set_value("math").run()
+    assert not at.exception
+    at.segmented_control(key="ocr_mode").set_value("auto").run()
+    assert not at.exception
 
     # Translate scanned text (mock external GoogleTranslator network call)
     mock_tr = TranslationResult(

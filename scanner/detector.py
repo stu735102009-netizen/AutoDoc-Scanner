@@ -2,12 +2,58 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
 
 from scanner.exceptions import DocumentNotFoundError, InvalidEditParametersError
+
+_DOCALIGNER_LOCK = threading.Lock()
+_DOCALIGNER_MODEL: object | None = None
+_DOCALIGNER_INIT_ERROR: str | None = None
+
+
+def _get_docaligner_model() -> object | None:
+    """Lazily load DocAligner (lcnet100 ONNX) with safe fallback if unavailable on host."""
+    global _DOCALIGNER_MODEL, _DOCALIGNER_INIT_ERROR
+    if _DOCALIGNER_MODEL is not None:
+        return _DOCALIGNER_MODEL
+    if _DOCALIGNER_INIT_ERROR is not None:
+        return None
+
+    with _DOCALIGNER_LOCK:
+        if _DOCALIGNER_MODEL is not None:
+            return _DOCALIGNER_MODEL
+        if _DOCALIGNER_INIT_ERROR is not None:
+            return None
+        try:
+            # capybara imports TurboJPEG() at module load; stub it if native turbojpeg.dll is missing on Windows.
+            try:
+                import turbojpeg
+
+                try:
+                    turbojpeg.TurboJPEG()
+                except RuntimeError:
+                    class _StubTurboJPEG:
+                        def __init__(self, *args: object, **kwargs: object) -> None:
+                            pass
+
+                    turbojpeg.TurboJPEG = _StubTurboJPEG  # type: ignore[misc]
+            except ImportError:
+                pass
+
+            import docaligner
+
+            _DOCALIGNER_MODEL = docaligner.DocAligner(
+                model_type=docaligner.ModelType.heatmap,
+                model_cfg="lcnet100",
+            )
+            return _DOCALIGNER_MODEL
+        except Exception as exc:
+            _DOCALIGNER_INIT_ERROR = str(exc)
+            return None
 
 
 @dataclass(slots=True)
@@ -384,13 +430,56 @@ def _draw_debug_overlay(bgr: np.ndarray, corners: np.ndarray, found: bool) -> np
     return overlay
 
 
+def _validate_docaligner_quad(
+    quad: np.ndarray,
+    img_w: int,
+    img_h: int,
+    grad_mag: np.ndarray,
+) -> tuple[float, float, np.ndarray, bool]:
+    """Validate DocAligner predicted 4 corners geometrically and compute confidence score."""
+    if quad.shape != (4, 2):
+        return 0.0, 0.0, quad, False
+
+    ordered = order_points(quad)
+    ordered[:, 0] = np.clip(ordered[:, 0], 0, img_w - 1)
+    ordered[:, 1] = np.clip(ordered[:, 1], 0, img_h - 1)
+
+    img_area = float(img_w * img_h)
+    area = float(cv2.contourArea(ordered))
+    area_ratio = area / max(1.0, img_area)
+    if area_ratio < 0.06 or area_ratio > 0.99:
+        return 0.0, area_ratio, ordered, False
+
+    if not cv2.isContourConvex(ordered.astype(np.int32)):
+        return 0.0, area_ratio, ordered, False
+
+    angles = _quad_angles_degrees(ordered)
+    if min(angles) < 30.0 or max(angles) > 150.0:
+        return 0.0, area_ratio, ordered, False
+
+    edges = [float(np.linalg.norm(ordered[(i + 1) % 4] - ordered[i])) for i in range(4)]
+    if min(edges) < min(img_w, img_h) * 0.10:
+        return 0.0, area_ratio, ordered, False
+
+    opp1 = min(edges[0], edges[2]) / max(1.0, max(edges[0], edges[2]))
+    opp2 = min(edges[1], edges[3]) / max(1.0, max(edges[1], edges[3]))
+    if min(opp1, opp2) < 0.30:
+        return 0.0, area_ratio, ordered, False
+
+    edge_support = _edge_gradient_support(grad_mag, ordered)
+    angle_quality = 1.0 - min(1.0, float(np.mean([abs(a - 90.0) for a in angles])) / 45.0)
+    confidence = float(np.clip(0.70 + 0.18 * edge_support + 0.12 * angle_quality, 0.72, 0.98))
+    return confidence, area_ratio, ordered, True
+
+
 def detect_document_corners(
     bgr: np.ndarray,
     *,
     working_max_dim: int = 800,
     return_debug: bool = True,
+    use_deep_learning: bool = True,
 ) -> DetectionResult:
-    """Automatically detect a 4-corner document boundary using multi-strategy OpenCV pipelines."""
+    """Automatically detect a 4-corner document boundary using DocAligner ONNX + OpenCV cascade fallback."""
     if bgr is None or bgr.size == 0 or bgr.ndim < 2:
         raise InvalidEditParametersError(
             "Ảnh đầu vào không hợp lệ để phát hiện tài liệu.",
@@ -433,17 +522,46 @@ def detect_document_corners(
     gy = cv2.Sobel(blurred_for_grad, cv2.CV_32F, 0, 1, ksize=3)
     grad_mag = cv2.magnitude(gx, gy)
 
-    all_candidates: list[tuple[float, float, np.ndarray, str]] = []
     close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-
-    # Strategy 1: CLAHE + Bilateral Filter + Auto Canny + Morphological Close
-    # Handles standard photos and mild shadows while preserving paper edges.
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
     enhanced_gray = clahe.apply(gray)
     bilateral = cv2.bilateralFilter(enhanced_gray, d=9, sigmaColor=65, sigmaSpace=65)
     edges_canny = _auto_canny(bilateral)
     edges_canny = cv2.morphologyEx(edges_canny, cv2.MORPH_CLOSE, close_kernel, iterations=2)
     edges_canny = cv2.dilate(edges_canny, np.ones((3, 3), np.uint8), iterations=1)
+
+    # Tier 1: DocAligner (lcnet100 ONNX heatmap regression) for complex backgrounds, shadows & low contrast.
+    if use_deep_learning:
+        dl_model = _get_docaligner_model()
+        if dl_model is not None:
+            try:
+                dl_poly = dl_model(work)  # type: ignore[operator]
+                if isinstance(dl_poly, np.ndarray) and dl_poly.shape == (4, 2):
+                    dl_conf, dl_area, dl_ordered, dl_ok = _validate_docaligner_quad(
+                        dl_poly, work_w, work_h, grad_mag
+                    )
+                    if dl_ok:
+                        orig_corners = order_points(dl_ordered / scale)
+                        orig_corners[:, 0] = np.clip(orig_corners[:, 0], 0, orig_w - 1)
+                        orig_corners[:, 1] = np.clip(orig_corners[:, 1], 0, orig_h - 1)
+                        return DetectionResult(
+                            found=True,
+                            corners=orig_corners,
+                            confidence=round(dl_conf, 3),
+                            strategy="DocAligner (lcnet100 ONNX)",
+                            area_ratio=round(dl_area, 3),
+                            message=f"Đã phát hiện tài liệu (DocAligner lcnet100, độ tin cậy {dl_conf * 100:.0f}%).",
+                            warnings=[],
+                            debug_edges=edges_canny if return_debug else None,
+                            debug_overlay=_draw_debug_overlay(bgr, orig_corners, True) if return_debug else None,
+                        )
+            except Exception:
+                pass
+
+    # Tier 2: Multi-strategy OpenCV cascade fallback
+    all_candidates: list[tuple[float, float, np.ndarray, str]] = []
+
+    # Strategy 1: CLAHE + Bilateral Filter + Auto Canny + Morphological Close
     all_candidates.extend(
         _extract_quads_from_binary(edges_canny, work_w, work_h, grad_mag, "CLAHE + Bilateral + Canny")
     )

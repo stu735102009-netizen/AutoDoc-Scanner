@@ -55,7 +55,7 @@ def test_brightness_contrast_and_scan_modes() -> None:
     assert bright.shape == page.shape
     assert float(bright.mean()) >= float(page.mean()) - 1.0
 
-    for mode in ("original", "enhance_color", "grayscale", "magic_bw", "adaptive_bw"):
+    for mode in ("original", "enhance_color", "grayscale", "magic_bw", "adaptive_bw", "sauvola_bw"):
         out = apply_scan_mode(page, mode)  # type: ignore[arg-type]
         assert out.shape == page.shape
         assert out.dtype == np.uint8

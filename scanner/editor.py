@@ -10,7 +10,14 @@ import numpy as np
 
 from scanner.exceptions import InvalidEditParametersError
 
-ScanMode = Literal["original", "enhance_color", "grayscale", "magic_bw", "adaptive_bw"]
+try:
+    from skimage.filters import threshold_sauvola
+
+    SAUVOLA_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    SAUVOLA_AVAILABLE = False
+
+ScanMode = Literal["original", "enhance_color", "grayscale", "magic_bw", "adaptive_bw", "sauvola_bw"]
 
 SCAN_MODE_LABELS: dict[ScanMode, str] = {
     "original": "Màu gốc",
@@ -18,6 +25,7 @@ SCAN_MODE_LABELS: dict[ScanMode, str] = {
     "grayscale": "Thang xám",
     "magic_bw": "Quét tài liệu (Khử bóng)",
     "adaptive_bw": "Trắng đen sắc nét (OCR)",
+    "sauvola_bw": "Đen trắng Sauvola (Giấy cũ/Nét mảnh)",
 }
 
 
@@ -254,6 +262,23 @@ def apply_scan_mode(bgr: np.ndarray, mode: ScanMode) -> np.ndarray:
             block_size,
             11,
         )
+        return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+
+    if mode == "sauvola_bw":
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        norm = _remove_shadows_division(gray)
+        win_size = max(15, (min(gray.shape[:2]) // 28) | 1)
+        if win_size % 2 == 0:
+            win_size += 1
+        if SAUVOLA_AVAILABLE:
+            thresh_map = threshold_sauvola(norm, window_size=win_size, k=0.22)
+            binary = ((norm.astype(np.float32) > thresh_map).astype(np.uint8)) * 255
+        else:
+            binary = cv2.adaptiveThreshold(
+                norm, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, win_size, 10
+            )
+        # Mild morphological opening removes isolated pepper noise without breaking thin diacritics.
+        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8), iterations=1)
         return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
 
     raise InvalidEditParametersError(

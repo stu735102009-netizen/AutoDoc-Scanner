@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import streamlit as st
 
 from scanner.corner_editor import corner_editor
@@ -27,7 +28,15 @@ from scanner.editor import (
 from scanner.exceptions import DocumentScanError, ErrorReport
 from scanner.image_io import SUPPORTED_EXTENSIONS, bgr_to_rgb, encode_image_bytes, load_image_from_bytes
 from scanner.logging_utils import get_scanner_logger
-from scanner.ocr_engine import OCRResult, get_available_languages, run_ocr
+from scanner.ocr_engine import (
+    OCR_MODE_LABELS,
+    OCRLine,
+    OCRMode,
+    OCRResult,
+    analyze_text_lines,
+    get_available_languages,
+    run_ocr,
+)
 from scanner.pdf_exporter import PageSizeMode, PDFExportReport, export_images_to_pdf
 from scanner.samples import generate_sample_cases
 from scanner.storage import save_scanned_document
@@ -87,6 +96,7 @@ def _ensure_scan_state() -> None:
         "scan_contrast": 1.0,
         "scan_sharpness": 0.2,
         "scan_mode": "enhance_color",
+        "ocr_mode": "auto",
         "studio_step": "1. Cắt & Xoay",
     }
     for key, val in defaults.items():
@@ -115,13 +125,21 @@ def _set_corner_state_for_component(editor_key: str, corners_px: np.ndarray, img
     st.session_state[editor_key] = {"corners": norm}
 
 
-def _run_ocr_and_store(target_bgr: np.ndarray, lang: str, enhance: bool, auto_orient: bool, tess_path: str | None) -> bool:
+def _run_ocr_and_store(
+    target_bgr: np.ndarray,
+    lang: str,
+    enhance: bool,
+    auto_orient: bool,
+    tess_path: str | None,
+    ocr_mode: OCRMode = "standard",
+) -> bool:
     try:
         ocr_res: OCRResult = run_ocr(
             target_bgr,
             lang=lang,
             enhance=enhance,
             auto_orient=auto_orient,
+            ocr_mode=ocr_mode,
             tesseract_path=tess_path,
             draw_boxes=True,
         )
@@ -270,13 +288,27 @@ det_res: DetectionResult = st.session_state.scan_detection
 tess_override = st.session_state.tesseract_path.strip() or None
 avail_langs, ocr_init_err = _cached_ocr_languages(tess_override)
 lang_options: list[str] = []
-if "vie" in avail_langs and "eng" in avail_langs:
-    lang_options.append("vie+eng")
+for combo in ("vie+eng", "jpn+eng", "kor+eng"):
+    parts = combo.split("+")
+    if all(p in avail_langs for p in parts):
+        lang_options.append(combo)
 for l_code in avail_langs:
     if l_code not in lang_options:
         lang_options.append(l_code)
 if not lang_options:
-    lang_options = ["vie+eng", "vie", "eng"]
+    lang_options = ["vie+eng", "vie", "eng", "chi_sim", "jpn", "kor"]
+
+_OCR_LANG_LABELS: dict[str, str] = {
+    "vie+eng": "Tiếng Việt + Anh (vie+eng)",
+    "vie": "Tiếng Việt (vie)",
+    "eng": "Tiếng Anh (eng)",
+    "chi_sim": "Tiếng Trung Giản thể (chi_sim)",
+    "chi_tra": "Tiếng Trung Phồn thể (chi_tra)",
+    "jpn": "Tiếng Nhật (jpn)",
+    "jpn+eng": "Tiếng Nhật + Anh (jpn+eng)",
+    "kor": "Tiếng Hàn (kor)",
+    "kor+eng": "Tiếng Hàn + Anh (kor+eng)",
+}
 
 # ---------------------------------------------------------------------------
 # 3. Main Two-Column Studio: Controls (Left) + Sticky Live Preview (Right)
@@ -354,7 +386,14 @@ with col_studio:
                 st.session_state.scan_corners = current_corners
 
         elif studio_step == "2. Làm đẹp ảnh":
-            mode_keys: list[ScanMode] = ["enhance_color", "magic_bw", "adaptive_bw", "grayscale", "original"]
+            mode_keys: list[ScanMode] = [
+                "enhance_color",
+                "magic_bw",
+                "sauvola_bw",
+                "adaptive_bw",
+                "grayscale",
+                "original",
+            ]
             st.segmented_control(
                 "Chế độ lọc tài liệu",
                 options=mode_keys,
@@ -423,52 +462,204 @@ with col_studio:
             edit_error = err
 
         if studio_step == "3. OCR & Dịch":
-            if ocr_init_err is not None:
-                _show_error(ocr_init_err)
+            pending_ocr_mode = st.session_state.pop("_pending_ocr_mode", None)
+            if pending_ocr_mode is not None:
+                st.session_state.ocr_mode = pending_ocr_mode
 
-            o1, o2, o3 = st.columns([1.4, 1.0, 1.0], vertical_alignment="bottom")
-            with o1:
-                ocr_lang = st.selectbox(
-                    "Ngôn ngữ tài liệu",
-                    options=lang_options,
-                    format_func=lambda v: {
-                        "vie+eng": "Tiếng Việt + Anh (vie+eng)",
-                        "vie": "Tiếng Việt (vie)",
-                        "eng": "Tiếng Anh (eng)",
-                    }.get(v, v),
-                    key="ocr_lang_select",
-                )
-            with o2:
-                ocr_enhance = st.toggle("Tăng nét dấu Việt", value=True, key="ocr_enhance_toggle")
-            with o3:
-                ocr_auto_orient = st.toggle("Tự xoay chiều chữ", value=True, key="ocr_auto_orient_toggle")
+            selected_ocr_mode: OCRMode = st.segmented_control(
+                "Chế độ nhận diện",
+                options=["auto", "standard", "handwriting", "math"],
+                format_func=lambda m: {
+                    "auto": "Tự động cả trang",
+                    "standard": "Văn bản in",
+                    "handwriting": "Chữ viết tay",
+                    "math": "Công thức Toán",
+                }[m],
+                key="ocr_mode",
+            ) or "auto"
 
+            if selected_ocr_mode in ("auto", "standard"):
+                if ocr_init_err is not None:
+                    _show_error(ocr_init_err)
+                if selected_ocr_mode == "auto":
+                    st.caption(OCR_MODE_LABELS["auto"])
+                o1, o2, o3 = st.columns([1.4, 1.0, 1.0], vertical_alignment="bottom")
+                with o1:
+                    ocr_lang = st.selectbox(
+                        "Ngôn ngữ tài liệu",
+                        options=lang_options,
+                        format_func=lambda v: _OCR_LANG_LABELS.get(v, v),
+                        key="ocr_lang_select",
+                    )
+                with o2:
+                    ocr_enhance = st.toggle("Tăng nét dấu", value=True, key="ocr_enhance_toggle")
+                with o3:
+                    ocr_auto_orient = st.toggle("Tự xoay chiều chữ", value=True, key="ocr_auto_orient_toggle")
+            else:
+                ocr_lang = st.session_state.get("ocr_lang_select", lang_options[0])
+                o1, o2 = st.columns([1.6, 1.0], vertical_alignment="center")
+                with o1:
+                    st.caption(OCR_MODE_LABELS[selected_ocr_mode])
+                with o2:
+                    ocr_enhance = st.toggle("Khử bóng trước OCR", value=True, key="ocr_enhance_toggle")
+                ocr_auto_orient = False
+
+            run_disabled = (edited_bgr is None) or (
+                selected_ocr_mode in ("auto", "standard") and ocr_init_err is not None
+            )
             if st.button(
-                "Nhận diện văn bản ngay (OCR)",
+                "Nhận diện ngay (OCR)",
                 type="primary",
                 icon=":material/text_fields:",
-                disabled=(ocr_init_err is not None or edited_bgr is None),
+                disabled=run_disabled,
                 width="stretch",
                 key="run_ocr_btn",
             ) and edited_bgr is not None:
-                with st.spinner("Đang nhận diện văn bản tiếng Việt / tiếng Anh..."):
-                    _run_ocr_and_store(edited_bgr, ocr_lang, ocr_enhance, ocr_auto_orient, tess_override)
+                with st.spinner(f"Đang chạy: {OCR_MODE_LABELS[selected_ocr_mode]}..."):
+                    _run_ocr_and_store(
+                        edited_bgr,
+                        ocr_lang,
+                        ocr_enhance,
+                        ocr_auto_orient,
+                        tess_override,
+                        ocr_mode=selected_ocr_mode,
+                    )
 
             curr_ocr: OCRResult | None = st.session_state.scan_ocr_result
             if curr_ocr is not None:
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Số từ", str(curr_ocr.word_count), border=True, height="stretch")
-                m2.metric("Số ký tự", str(curr_ocr.char_count), border=True, height="stretch")
-                m3.metric("Độ tin cậy", f"{curr_ocr.mean_confidence:.1f}%", border=True, height="stretch")
+                line_cnt_val = len(curr_ocr.lines) if curr_ocr.lines else len(
+                    [ln for ln in curr_ocr.text.splitlines() if ln.strip()]
+                )
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Số dòng", str(line_cnt_val), border=True, height="stretch")
+                m2.metric("Tổng số chữ", str(curr_ocr.word_count), border=True, height="stretch")
+                m3.metric("Số ký tự", str(curr_ocr.char_count), border=True, height="stretch")
+                m4.metric("Độ tin cậy", f"{curr_ocr.mean_confidence:.1f}%", border=True, height="stretch")
+                st.caption(f"Định tuyến OCR: `{curr_ocr.engine_detail}`")
 
                 for w_msg in curr_ocr.warnings:
                     st.warning(w_msg, icon=":material/warning:")
 
+                if curr_ocr.ocr_mode == "standard" and curr_ocr.mean_confidence < 60.0 and edited_bgr is not None:
+                    with st.container(horizontal=True):
+                        if st.button(
+                            "Thử bằng Chữ viết tay (VietOCR)",
+                            icon=":material/auto_fix_high:",
+                            key="retry_handwriting_btn",
+                        ):
+                            with st.spinner("Đang nhận diện chữ viết tay..."):
+                                _run_ocr_and_store(
+                                    edited_bgr,
+                                    ocr_lang,
+                                    ocr_enhance,
+                                    False,
+                                    tess_override,
+                                    ocr_mode="handwriting",
+                                )
+                            st.session_state["_pending_ocr_mode"] = "handwriting"
+                            st.rerun()
+                        if st.button(
+                            "Thử bằng Công thức Toán",
+                            icon=":material/science:",
+                            key="retry_math_btn",
+                        ):
+                            with st.spinner("Đang nhận dạng công thức toán..."):
+                                _run_ocr_and_store(
+                                    edited_bgr,
+                                    ocr_lang,
+                                    ocr_enhance,
+                                    False,
+                                    tess_override,
+                                    ocr_mode="math",
+                                )
+                            st.session_state["_pending_ocr_mode"] = "math"
+                            st.rerun()
+
             edited_ocr_text = st.text_area(
-                "Văn bản đã quét (có thể sửa hoặc dán thêm trước khi dịch)",
-                height=165,
+                "Văn bản / LaTeX đã quét (có thể sửa hoặc dán thêm trước khi dịch)",
+                height=180,
                 key="scan_ocr_text_edit",
             )
+
+            # Live line-by-line word counter & content classifier table
+            if edited_ocr_text.strip():
+                display_lines: list[OCRLine]
+                if curr_ocr is not None and curr_ocr.lines and edited_ocr_text.strip() == curr_ocr.text.strip():
+                    display_lines = curr_ocr.lines
+                else:
+                    fallback_conf = curr_ocr.mean_confidence if curr_ocr is not None else 0.0
+                    display_lines = analyze_text_lines(edited_ocr_text, default_conf=fallback_conf)
+
+                if display_lines:
+                    _KIND_VN = {
+                        "text": "Văn bản",
+                        "mixed": "Chữ + Toán",
+                        "math": "Công thức",
+                        "handwriting": "Viết tay",
+                    }
+                    total_ln_words = sum(ln.word_count for ln in display_lines)
+                    avg_words = total_ln_words / len(display_lines)
+                    line_exp = st.expander(
+                        f"Kiểm tra từng dòng ({len(display_lines)} dòng • {total_ln_words} chữ)",
+                        expanded=True,
+                        icon=":material/format_list_numbered:",
+                    )
+                    with line_exp:
+                        st.caption(
+                            f"Trung bình **{avg_words:.1f} chữ/dòng** — bảng tự động cập nhật khi bạn sửa văn bản."
+                        )
+                        df_lines = pd.DataFrame(
+                            [
+                                {
+                                    "Dòng": ln.line_number,
+                                    "Loại": _KIND_VN.get(ln.kind, ln.kind),
+                                    "Số chữ": ln.word_count,
+                                    "Ký tự": ln.char_count,
+                                    "Tin cậy": ln.confidence,
+                                    "Nội dung": ln.text,
+                                }
+                                for ln in display_lines
+                            ]
+                        )
+                        st.dataframe(
+                            df_lines,
+                            alt="Bảng thống kê số chữ, loại nội dung và độ tin cậy trên từng dòng đã quét",
+                            hide_index=True,
+                            width="stretch",
+                            height=min(280, 42 + 35 * len(df_lines)),
+                            column_config={
+                                "Dòng": st.column_config.NumberColumn("Dòng", format="%d", width="small"),
+                                "Loại": st.column_config.TextColumn("Loại", width="small"),
+                                "Số chữ": st.column_config.NumberColumn("Số chữ", format="%d", width="small"),
+                                "Ký tự": st.column_config.NumberColumn("Ký tự", format="%d", width="small"),
+                                "Tin cậy": st.column_config.ProgressColumn(
+                                    "Tin cậy", min_value=0.0, max_value=100.0, format="%.0f%%", width="small"
+                                ),
+                                "Nội dung": st.column_config.TextColumn("Nội dung", width="large"),
+                            },
+                        )
+
+            is_pure_math_view = selected_ocr_mode == "math" or (curr_ocr is not None and curr_ocr.ocr_mode == "math")
+            if is_pure_math_view and edited_ocr_text.strip():
+                with st.container(border=True):
+                    st.caption("Xem trước công thức Toán học (LaTeX):")
+                    for formula_line in edited_ocr_text.strip().splitlines():
+                        cleaned_f = formula_line.strip()
+                        if not cleaned_f:
+                            continue
+                        if cleaned_f.count("{") == cleaned_f.count("}") and (
+                            "\\begin{" not in cleaned_f or "\\end{" in cleaned_f
+                        ):
+                            st.latex(cleaned_f)
+                        else:
+                            st.code(cleaned_f, language="latex")
+            elif edited_ocr_text.strip() and "$" in edited_ocr_text:
+                with st.container(border=True):
+                    st.caption("Xem trước tài liệu kết hợp (Chữ + Công thức Toán):")
+                    for preview_line in edited_ocr_text.strip().splitlines():
+                        if preview_line.strip():
+                            st.markdown(preview_line.strip())
+
             st.download_button(
                 "Tải văn bản gốc (.txt)",
                 data=edited_ocr_text.encode("utf-8"),
@@ -481,6 +672,17 @@ with col_studio:
 
             st.space("small")
             st.markdown("**:material/translate: Dịch văn bản sang ngôn ngữ khác**")
+            with st.container(horizontal=True, vertical_alignment="center"):
+                merge_lines = st.toggle(
+                    "Ghép dòng ngắt quãng",
+                    value=True,
+                    key="trans_merge_lines",
+                )
+                preserve_math = st.toggle(
+                    "Giữ nguyên công thức Toán (LaTeX)",
+                    value=True,
+                    key="trans_preserve_math",
+                )
             t1, t2, t3 = st.columns([1.1, 1.1, 1.0], vertical_alignment="bottom")
             with t1:
                 src_lang = st.selectbox(
@@ -514,10 +716,12 @@ with col_studio:
                                 edited_ocr_text,
                                 source_lang=src_lang,
                                 target_lang=tgt_lang,
+                                merge_broken_lines=merge_lines,
+                                preserve_math=preserve_math,
                             )
                             st.session_state.scan_translated_text = t_res.translated_text
                             st.session_state.scan_translation_info = (
-                                f"Đã dịch sang {TARGET_LANGUAGES[tgt_lang]} ({t_res.char_count} ký tự)"
+                                f"Đã dịch sang {TARGET_LANGUAGES[tgt_lang]} ({t_res.char_count} ký tự • {t_res.backend_used})"
                             )
                             st.toast("Dịch văn bản thành công.", icon=":material/check_circle:")
                         except DocumentScanError as err:
@@ -532,6 +736,12 @@ with col_studio:
                 key="scan_translated_text",
                 placeholder="Kết quả dịch sang ngôn ngữ đích sẽ hiển thị tại đây...",
             )
+            if translated_edit.strip() and "$" in translated_edit:
+                with st.container(border=True):
+                    st.caption("Xem trước bản dịch kèm công thức Toán:")
+                    for tr_line in translated_edit.strip().splitlines():
+                        if tr_line.strip():
+                            st.markdown(tr_line.strip())
             if translated_edit.strip():
                 st.download_button(
                     "Tải bản dịch (.txt)",
@@ -721,20 +931,22 @@ with col_preview:
                         icon=":material/check_circle:",
                     )
 
+                curr_ocr_mode: OCRMode = st.session_state.get("ocr_mode", "auto") or "auto"
                 if st.button(
                     "Quét OCR nhanh",
                     type="primary",
                     icon=":material/text_fields:",
-                    disabled=(ocr_init_err is not None),
+                    disabled=(curr_ocr_mode in ("auto", "standard") and ocr_init_err is not None),
                     key="quick_ocr_btn",
                 ):
-                    with st.spinner("Đang nhận diện văn bản..."):
+                    with st.spinner("Đang nhận diện nội dung..."):
                         ok = _run_ocr_and_store(
                             edited_bgr,
                             st.session_state.get("ocr_lang_select", lang_options[0]),
                             st.session_state.get("ocr_enhance_toggle", True),
                             st.session_state.get("ocr_auto_orient_toggle", True),
                             tess_override,
+                            ocr_mode=curr_ocr_mode,
                         )
                     if ok:
                         st.session_state["_pending_studio_step"] = "3. OCR & Dịch"

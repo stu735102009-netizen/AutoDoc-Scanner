@@ -19,3 +19,7 @@ logs/
 # File tạm
 .DS_Store
 Thumbs.db
+
+models/
+.venv/
+__pycache__/

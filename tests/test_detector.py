@@ -22,15 +22,17 @@ def test_order_points_handles_shuffled_quad() -> None:
 
 def test_detect_all_synthetic_lighting_and_pose_samples() -> None:
     samples = generate_sample_cases()
-    for sample in samples:
-        loaded = load_image_from_bytes(sample.image_bytes, sample.filename)
-        det = detect_document_corners(loaded.bgr, return_debug=True)
-        assert det.found is sample.expect_detected, (
-            f"Unexpected detection for {sample.filename}: found={det.found}, msg={det.message}"
-        )
-        if sample.expect_detected:
-            warped = four_point_transform(loaded.bgr, det.corners)
-            assert warped.shape[0] >= 200 and warped.shape[1] >= 200
+    for use_dl in (True, False):
+        for sample in samples:
+            loaded = load_image_from_bytes(sample.image_bytes, sample.filename)
+            det = detect_document_corners(loaded.bgr, return_debug=True, use_deep_learning=use_dl)
+            assert det.found is sample.expect_detected, (
+                f"Unexpected detection (use_dl={use_dl}) for {sample.filename}: "
+                f"found={det.found}, msg={det.message}"
+            )
+            if sample.expect_detected:
+                warped = four_point_transform(loaded.bgr, det.corners)
+                assert warped.shape[0] >= 200 and warped.shape[1] >= 200
 
 
 def test_four_point_transform_validation_errors() -> None:
