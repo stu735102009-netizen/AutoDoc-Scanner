@@ -164,6 +164,55 @@ def _touches_border_count(quad: np.ndarray, w: int, h: int, margin: float = 3.0)
     return count
 
 
+def _exterior_edge_ratio(grad_mag: np.ndarray, quad: np.ndarray) -> float:
+    """Estimate fraction of strong edge/text pixels that lie clearly outside the candidate quad."""
+    h, w = grad_mag.shape[:2]
+    mask_in = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillConvexPoly(mask_in, quad.astype(np.int32), 255)
+    # Ignore a small margin (4% of min dim) around the quad boundary so paper edges don't count as outside text.
+    k = max(5, (min(h, w) // 35) | 1)
+    mask_excl = cv2.dilate(mask_in, np.ones((k, k), np.uint8)) == 0
+    strong_thresh = max(28.0, float(np.percentile(grad_mag, 88)))
+    strong = grad_mag >= strong_thresh
+    total_strong = int(np.count_nonzero(strong))
+    if total_strong < 20:
+        return 0.0
+    outside_strong = int(np.count_nonzero(strong & mask_excl))
+    return outside_strong / float(total_strong)
+
+
+def _complete_3pt_quad(pts3: np.ndarray, img_w: int, img_h: int) -> np.ndarray | None:
+    """Reconstruct the missing 4th corner from 3 corners via parallelogram completion."""
+    if pts3.shape != (3, 2):
+        return None
+    best_quad: np.ndarray | None = None
+    best_err = float("inf")
+    for pivot_idx in range(3):
+        a = pts3[pivot_idx]
+        others = [pts3[i] for i in range(3) if i != pivot_idx]
+        p4 = others[0] + others[1] - a
+        cand = order_points(np.vstack([pts3, p4[None, :]]))
+        if not cv2.isContourConvex(cand.astype(np.int32)):
+            continue
+        angles = _quad_angles_degrees(cand)
+        angle_err = float(np.mean([abs(ang - 90.0) for ang in angles]))
+        oob = (
+            max(0.0, -float(p4[0]))
+            + max(0.0, float(p4[0]) - (img_w - 1))
+            + max(0.0, -float(p4[1]))
+            + max(0.0, float(p4[1]) - (img_h - 1))
+        )
+        err = angle_err + 0.15 * oob
+        if oob <= max(img_w, img_h) * 0.15 and err < best_err:
+            best_err = err
+            best_quad = cand
+    if best_quad is None:
+        return None
+    best_quad[:, 0] = np.clip(best_quad[:, 0], 0, img_w - 1)
+    best_quad[:, 1] = np.clip(best_quad[:, 1], 0, img_h - 1)
+    return order_points(best_quad)
+
+
 def _score_quad_candidate(
     quad: np.ndarray,
     img_w: int,
@@ -177,14 +226,14 @@ def _score_quad_candidate(
     area = float(cv2.contourArea(ordered))
     area_ratio = area / max(1.0, img_area)
 
-    if area_ratio < 0.08 or area_ratio > 0.985:
+    if area_ratio < 0.20 or area_ratio > 0.992:
         return 0.0, area_ratio, False
 
     if not cv2.isContourConvex(ordered.astype(np.int32)):
         return 0.0, area_ratio, False
 
-    # Reject trivial full-frame border rectangles (e.g., adaptive threshold catching the image frame).
-    if area_ratio > 0.94 and _touches_border_count(ordered, img_w, img_h) >= 3:
+    # Reject trivial full-frame border rectangles only if they touch all 4 edges with weak gradient support.
+    if area_ratio > 0.975 and _touches_border_count(ordered, img_w, img_h) >= 4:
         return 0.0, area_ratio, False
 
     angles = _quad_angles_degrees(ordered)
@@ -193,7 +242,7 @@ def _score_quad_candidate(
 
     # Check opposite side lengths aren't wildly degenerate.
     edges = [float(np.linalg.norm(ordered[(i + 1) % 4] - ordered[i])) for i in range(4)]
-    if min(edges) < min(img_w, img_h) * 0.12:
+    if min(edges) < min(img_w, img_h) * 0.16:
         return 0.0, area_ratio, False
 
     opp1 = min(edges[0], edges[2]) / max(1.0, max(edges[0], edges[2]))
@@ -202,16 +251,22 @@ def _score_quad_candidate(
         return 0.0, area_ratio, False
 
     edge_support = _edge_gradient_support(grad_mag, ordered)
-    if edge_support < 0.38:
+    if edge_support < 0.35:
         return 0.0, area_ratio, False
+
+    ext_ratio = _exterior_edge_ratio(grad_mag, ordered)
+    # Heavily penalize small interior boxes (e.g. tables/headers) when lots of text/edges lie outside.
+    exterior_penalty = 1.0
+    if area_ratio < 0.55 and ext_ratio > 0.32:
+        exterior_penalty = max(0.35, 1.0 - 1.15 * (ext_ratio - 0.30))
 
     angle_quality = 1.0 - min(1.0, float(np.mean([abs(a - 90.0) for a in angles])) / 45.0)
     score = (
-        0.42 * min(1.0, area_ratio / 0.65)
-        + 0.38 * edge_support
-        + 0.12 * angle_quality
+        0.44 * min(1.0, area_ratio / 0.72)
+        + 0.34 * edge_support
+        + 0.14 * angle_quality
         + 0.08 * float(np.clip(rectangularity, 0.0, 1.0))
-    )
+    ) * exterior_penalty
     return float(np.clip(score, 0.0, 1.0)), area_ratio, True
 
 
@@ -221,9 +276,12 @@ def _extract_quads_from_binary(
     img_h: int,
     grad_mag: np.ndarray,
     strategy_name: str,
+    *,
+    external_only: bool = False,
 ) -> list[tuple[float, float, np.ndarray, str]]:
     """Find and score candidate 4-corner polygons from an edge/binary map."""
-    contours, _ = cv2.findContours(binary_img, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    retr_mode = cv2.RETR_EXTERNAL if external_only else cv2.RETR_LIST
+    contours, _ = cv2.findContours(binary_img, retr_mode, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return []
 
@@ -232,7 +290,7 @@ def _extract_quads_from_binary(
 
     for cnt in contours:
         cnt_area = float(cv2.contourArea(cnt))
-        if cnt_area < img_w * img_h * 0.06:
+        if cnt_area < img_w * img_h * 0.18:
             continue
 
         hull = cv2.convexHull(cnt)
@@ -349,10 +407,11 @@ def _fit_quad_from_hough_lines(
         return []
 
     candidates: list[tuple[float, float, np.ndarray, str]] = []
-    best_a1 = max(a_pos, key=lambda s: s[5])[:4]
-    best_a2 = max(a_neg, key=lambda s: s[5])[:4]
-    best_b1 = max(b_pos, key=lambda s: s[5])[:4]
-    best_b2 = max(b_neg, key=lambda s: s[5])[:4]
+    # Prefer segments that are both long and close to the outer perimeter (avoids interior table rules).
+    best_a1 = max(a_pos, key=lambda s: s[5] + 1.4 * abs(_signed_offset(s)))[:4]
+    best_a2 = max(a_neg, key=lambda s: s[5] + 1.4 * abs(_signed_offset(s)))[:4]
+    best_b1 = max(b_pos, key=lambda s: s[5] + 1.4 * abs(_signed_offset(s)))[:4]
+    best_b2 = max(b_neg, key=lambda s: s[5] + 1.4 * abs(_signed_offset(s)))[:4]
 
     pts_raw = [
         _line_intersection(best_a1, best_b1),
@@ -447,7 +506,7 @@ def _validate_docaligner_quad(
     img_area = float(img_w * img_h)
     area = float(cv2.contourArea(ordered))
     area_ratio = area / max(1.0, img_area)
-    if area_ratio < 0.06 or area_ratio > 0.99:
+    if area_ratio < 0.18 or area_ratio > 0.995:
         return 0.0, area_ratio, ordered, False
 
     if not cv2.isContourConvex(ordered.astype(np.int32)):
@@ -516,45 +575,87 @@ def detect_document_corners(
             debug_overlay=_draw_debug_overlay(bgr, fallback, False) if return_debug else None,
         )
 
+    # Low-light boost before edge & gradient analysis so dark photos retain page boundaries.
+    work_for_edges = work
+    gray_for_edges = gray
+    if float(np.mean(gray)) < 85.0:
+        gamma = 0.55
+        lut = np.array([((i / 255.0) ** gamma) * 255.0 for i in range(256)], dtype=np.uint8)
+        work_for_edges = cv2.LUT(work, lut)
+        gray_for_edges = cv2.cvtColor(work_for_edges, cv2.COLOR_BGR2GRAY)
+
     # Shared gradient magnitude map used to validate candidate contour edges.
-    blurred_for_grad = cv2.GaussianBlur(gray, (5, 5), 0)
+    blurred_for_grad = cv2.GaussianBlur(gray_for_edges, (5, 5), 0)
     gx = cv2.Sobel(blurred_for_grad, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(blurred_for_grad, cv2.CV_32F, 0, 1, ksize=3)
     grad_mag = cv2.magnitude(gx, gy)
 
     close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
     clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
-    enhanced_gray = clahe.apply(gray)
+    enhanced_gray = clahe.apply(gray_for_edges)
     bilateral = cv2.bilateralFilter(enhanced_gray, d=9, sigmaColor=65, sigmaSpace=65)
     edges_canny = _auto_canny(bilateral)
     edges_canny = cv2.morphologyEx(edges_canny, cv2.MORPH_CLOSE, close_kernel, iterations=2)
     edges_canny = cv2.dilate(edges_canny, np.ones((3, 3), np.uint8), iterations=1)
 
-    # Tier 1: DocAligner (lcnet100 ONNX heatmap regression) for complex backgrounds, shadows & low contrast.
+    # Tier 1: DocAligner (lcnet100 ONNX heatmap regression) — raw pass, 3-pt completion, then padded pass.
     if use_deep_learning:
         dl_model = _get_docaligner_model()
         if dl_model is not None:
             try:
-                dl_poly = dl_model(work)  # type: ignore[operator]
-                if isinstance(dl_poly, np.ndarray) and dl_poly.shape == (4, 2):
+                dl_candidates: list[tuple[np.ndarray, str]] = []
+                dl_poly = dl_model(work_for_edges)  # type: ignore[operator]
+                if isinstance(dl_poly, np.ndarray):
+                    if dl_poly.shape == (4, 2):
+                        dl_candidates.append((dl_poly, "DocAligner (lcnet100 ONNX)"))
+                    elif dl_poly.shape == (3, 2):
+                        comp = _complete_3pt_quad(dl_poly, work_w, work_h)
+                        if comp is not None:
+                            dl_candidates.append((comp, "DocAligner (lcnet100 + 3-pt)"))
+
+                # Padded pass helps close-up / edge-touching pages where corners lie near image borders.
+                pad_px = max(24, int(round(max(work_h, work_w) * 0.14)))
+                padded_work = cv2.copyMakeBorder(
+                    work_for_edges, pad_px, pad_px, pad_px, pad_px, cv2.BORDER_CONSTANT, value=(36, 36, 36)
+                )
+                dl_pad = dl_model(padded_work)  # type: ignore[operator]
+                if isinstance(dl_pad, np.ndarray):
+                    if dl_pad.shape == (4, 2):
+                        dl_candidates.append((dl_pad - float(pad_px), "DocAligner (lcnet100 + Padded)"))
+                    elif dl_pad.shape == (3, 2):
+                        comp_p = _complete_3pt_quad(dl_pad - float(pad_px), work_w, work_h)
+                        if comp_p is not None:
+                            dl_candidates.append((comp_p, "DocAligner (lcnet100 + Padded 3-pt)"))
+
+                best_dl: tuple[float, float, np.ndarray, str] | None = None
+                for cand_poly, cand_strat in dl_candidates:
                     dl_conf, dl_area, dl_ordered, dl_ok = _validate_docaligner_quad(
-                        dl_poly, work_w, work_h, grad_mag
+                        cand_poly, work_w, work_h, grad_mag
                     )
-                    if dl_ok:
-                        orig_corners = order_points(dl_ordered / scale)
-                        orig_corners[:, 0] = np.clip(orig_corners[:, 0], 0, orig_w - 1)
-                        orig_corners[:, 1] = np.clip(orig_corners[:, 1], 0, orig_h - 1)
-                        return DetectionResult(
-                            found=True,
-                            corners=orig_corners,
-                            confidence=round(dl_conf, 3),
-                            strategy="DocAligner (lcnet100 ONNX)",
-                            area_ratio=round(dl_area, 3),
-                            message=f"Đã phát hiện tài liệu (DocAligner lcnet100, độ tin cậy {dl_conf * 100:.0f}%).",
-                            warnings=[],
-                            debug_edges=edges_canny if return_debug else None,
-                            debug_overlay=_draw_debug_overlay(bgr, orig_corners, True) if return_debug else None,
-                        )
+                    if not dl_ok:
+                        continue
+                    # Reject small interior DL boxes when substantial document text/edges lie outside.
+                    if dl_area < 0.50 and _exterior_edge_ratio(grad_mag, dl_ordered) > 0.35:
+                        continue
+                    if best_dl is None or (dl_conf + 0.25 * dl_area) > (best_dl[0] + 0.25 * best_dl[1]):
+                        best_dl = (dl_conf, dl_area, dl_ordered, cand_strat)
+
+                if best_dl is not None:
+                    dl_conf, dl_area, dl_ordered, dl_strat = best_dl
+                    orig_corners = order_points(dl_ordered / scale)
+                    orig_corners[:, 0] = np.clip(orig_corners[:, 0], 0, orig_w - 1)
+                    orig_corners[:, 1] = np.clip(orig_corners[:, 1], 0, orig_h - 1)
+                    return DetectionResult(
+                        found=True,
+                        corners=orig_corners,
+                        confidence=round(dl_conf, 3),
+                        strategy=dl_strat,
+                        area_ratio=round(dl_area, 3),
+                        message=f"Đã phát hiện tài liệu ({dl_strat}, độ tin cậy {dl_conf * 100:.0f}%).",
+                        warnings=[],
+                        debug_edges=edges_canny if return_debug else None,
+                        debug_overlay=_draw_debug_overlay(bgr, orig_corners, True) if return_debug else None,
+                    )
             except Exception:
                 pass
 
@@ -567,26 +668,24 @@ def detect_document_corners(
     )
 
     # Strategy 2: Illumination-normalized Otsu / Morphological background division
-    # Specifically targets uneven lighting, cast shadows, and low-light scenes.
     bg_ksize = max(31, (min(work_h, work_w) // 10) | 1)
     bg_est = cv2.morphologyEx(
-        gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bg_ksize, bg_ksize))
+        gray_for_edges, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bg_ksize, bg_ksize))
     )
-    norm_gray = np.clip((gray.astype(np.float32) / np.maximum(bg_est.astype(np.float32), 1.0)) * 255.0, 0, 255).astype(
-        np.uint8
-    )
+    norm_gray = np.clip(
+        (gray_for_edges.astype(np.float32) / np.maximum(bg_est.astype(np.float32), 1.0)) * 255.0, 0, 255
+    ).astype(np.uint8)
     blur_norm = cv2.GaussianBlur(norm_gray, (5, 5), 0)
     _, otsu_bin = cv2.threshold(blur_norm, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     otsu_bin = cv2.morphologyEx(otsu_bin, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8), iterations=1)
     otsu_bin = cv2.morphologyEx(otsu_bin, cv2.MORPH_CLOSE, close_kernel, iterations=2)
     all_candidates.extend(
-        _extract_quads_from_binary(otsu_bin, work_w, work_h, grad_mag, "Shadow-Normalized Otsu")
+        _extract_quads_from_binary(otsu_bin, work_w, work_h, grad_mag, "Shadow-Normalized Otsu", external_only=True)
     )
 
     # Strategy 3: Multi-channel (LAB L + Saturation + Value) Canny fusion
-    # Helps when paper and desk have similar brightness but different color/saturation (e.g. white paper on wood/beige desk).
-    lab = cv2.cvtColor(work, cv2.COLOR_BGR2LAB)
-    hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
+    lab = cv2.cvtColor(work_for_edges, cv2.COLOR_BGR2LAB)
+    hsv = cv2.cvtColor(work_for_edges, cv2.COLOR_BGR2HSV)
     fused_edges = np.zeros((work_h, work_w), dtype=np.uint8)
     for ch in (lab[:, :, 0], lab[:, :, 1], lab[:, :, 2], hsv[:, :, 1]):
         ch_blur = cv2.GaussianBlur(ch, (5, 5), 0)
@@ -597,17 +696,16 @@ def detect_document_corners(
         _extract_quads_from_binary(fused_edges, work_w, work_h, grad_mag, "Multi-Channel LAB/HSV Canny")
     )
 
-    # Strategy 4: Adaptive threshold on blurred gray (catches bright documents in dark rooms)
+    # Strategy 4: Adaptive threshold on blurred gray
     adaptive = cv2.adaptiveThreshold(
         blurred_for_grad, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, -5
     )
     adaptive = cv2.morphologyEx(adaptive, cv2.MORPH_CLOSE, close_kernel, iterations=2)
     all_candidates.extend(
-        _extract_quads_from_binary(adaptive, work_w, work_h, grad_mag, "Adaptive Threshold")
+        _extract_quads_from_binary(adaptive, work_w, work_h, grad_mag, "Adaptive Threshold", external_only=True)
     )
 
     # Strategy 5: Outer-border LAB color contrast segmentation
-    # Separates paper from wooden/colored/patterned desks even when brightness is similar.
     border_strip = max(4, min(work_h, work_w) // 24)
     border_pixels = np.concatenate(
         [
@@ -627,11 +725,39 @@ def detect_document_corners(
     _, lab_bin = cv2.threshold(lab_blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     lab_bin = cv2.morphologyEx(lab_bin, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8), iterations=2)
     all_candidates.extend(
-        _extract_quads_from_binary(lab_bin, work_w, work_h, grad_mag, "Border-LAB Contrast")
+        _extract_quads_from_binary(lab_bin, work_w, work_h, grad_mag, "Border-LAB Contrast", external_only=True)
     )
 
     # Strategy 6: Hough line intersection (handles occluded corners or broken Canny edges)
     all_candidates.extend(_fit_quad_from_hough_lines(fused_edges, work_w, work_h, grad_mag))
+
+    # Close-up full-page safeguard: if the photo already fills the frame with bright paper & text
+    # and no strong full-document boundary was found, keep the full page instead of cropping an interior table.
+    best_cand = max(all_candidates, key=lambda item: item[0]) if all_candidates else None
+    border_luma = np.concatenate([
+        gray[:border_strip, :].ravel(),
+        gray[-border_strip:, :].ravel(),
+        gray[:, :border_strip].ravel(),
+        gray[:, -border_strip:].ravel(),
+    ])
+    is_closeup_paper = (
+        float(np.median(border_luma)) >= 135.0
+        and float(np.std(gray)) >= 16.0
+        and float(np.percentile(grad_mag, 90)) >= 30.0
+    )
+    if is_closeup_paper and (best_cand is None or (best_cand[1] < 0.45 and best_cand[0] < 0.65)):
+        full_corners = default_inset_corners(orig_w, orig_h, margin_ratio=0.008)
+        return DetectionResult(
+            found=True,
+            corners=full_corners,
+            confidence=0.74,
+            strategy="Full-Page Close-up",
+            area_ratio=0.968,
+            message="Tài liệu chụp cận toàn trang — giữ nguyên toàn bộ khung trang để tránh cắt mất chữ.",
+            warnings=[],
+            debug_edges=edges_canny if return_debug else None,
+            debug_overlay=_draw_debug_overlay(bgr, full_corners, True) if return_debug else None,
+        )
 
     if not all_candidates:
         fallback = default_inset_corners(orig_w, orig_h)
