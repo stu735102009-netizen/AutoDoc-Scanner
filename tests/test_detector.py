@@ -60,3 +60,40 @@ def test_detect_white_paper_on_pale_colored_desk() -> None:
     assert det.found is True, f"Failed on pale desk: {det.message}"
     warped = four_point_transform(pale_desk_img, det.corners)
     assert warped.shape[0] >= 300 and warped.shape[1] >= 250
+
+
+def test_detector_corner_accuracy_and_steep_perspective_aspect_ratio() -> None:
+    page = make_synthetic_page(700, 990)  # A4 aspect ratio (W/H = 0.707)
+    # Real 3D camera projection tilted 42 degrees backward (f=1100 px) -> severely foreshortened trapezoid
+    f = 1100.0
+    theta = np.radians(42.0)
+    z0 = 1450.0
+    pts_3d = np.array(
+        [[-350, -495, 0], [350, -495, 0], [350, 495, 0], [-350, 495, 0]],
+        dtype=np.float64,
+    )
+    rot_x = np.array(
+        [[1, 0, 0], [0, np.cos(theta), -np.sin(theta)], [0, np.sin(theta), np.cos(theta)]],
+        dtype=np.float64,
+    )
+    proj = (pts_3d @ rot_x.T) + np.array([0.0, 0.0, z0])
+    gt = np.column_stack([600.0 + f * proj[:, 0] / proj[:, 2], 480.0 + f * proj[:, 1] / proj[:, 2]]).astype(np.float32)
+
+    steep_scene = place_page_on_background(
+        page,
+        canvas_w=1200,
+        canvas_h=960,
+        dst_corners=gt,
+        bg_color=(42, 48, 58),
+    )
+
+    for use_dl in (True, False):
+        det = detect_document_corners(steep_scene, return_debug=False, use_deep_learning=use_dl)
+        assert det.found is True
+        err = float(np.mean(np.linalg.norm(det.corners - gt, axis=1)))
+        assert err < 20.0, f"Corner error too high (use_dl={use_dl}): {err:.2f}px"
+
+    warped = four_point_transform(steep_scene, gt)
+    aspect_wh = warped.shape[1] / max(1.0, float(warped.shape[0]))
+    # True A4 aspect ratio (0.707) should be recovered cleanly instead of compressed trapezoid (~1.05+)
+    assert 0.60 <= aspect_wh <= 0.85

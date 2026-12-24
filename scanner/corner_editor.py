@@ -267,23 +267,34 @@ _CORNER_COMPONENT = st.components.v2.component(
 )
 
 
-def _encode_preview_data_url(bgr: np.ndarray, max_dim: int = 900) -> str:
-    """Create a lightweight JPEG data URL for smooth interactive canvas rendering."""
-    h, w = bgr.shape[:2]
+@st.cache_data(max_entries=12, show_spinner=False)
+def _cached_preview_data_url(cache_key: str, _bgr: np.ndarray, max_dim: int = 900) -> str:
+    """Create and cache a lightweight JPEG data URL for smooth interactive canvas rendering."""
+    h, w = _bgr.shape[:2]
     if max(h, w) > max_dim:
         scale = max_dim / float(max(h, w))
         preview = cv2.resize(
-            bgr,
+            _bgr,
             (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
             interpolation=cv2.INTER_AREA,
         )
     else:
-        preview = bgr
+        preview = _bgr
     ok, buf = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 85])
     if not ok:
         return ""
     b64 = base64.b64encode(buf.tobytes()).decode("ascii")
     return f"data:image/jpeg;base64,{b64}"
+
+
+def _encode_preview_data_url(bgr: np.ndarray, max_dim: int = 900) -> str:
+    """Return cached JPEG data URL keyed by fast subsampled pixel fingerprint."""
+    import hashlib
+
+    h, w = bgr.shape[:2]
+    sample = np.ascontiguousarray(bgr[::8, ::8]).tobytes()
+    fp = f"{w}x{h}:{hashlib.blake2b(sample, digest_size=8).hexdigest()}"
+    return _cached_preview_data_url(fp, bgr, max_dim=max_dim)
 
 
 def corner_editor(

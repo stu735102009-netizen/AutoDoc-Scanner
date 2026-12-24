@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,11 +18,15 @@ import numpy as np
 import pytesseract
 from PIL import Image
 
-from scanner.editor import SAUVOLA_AVAILABLE, estimate_skew_angle, rotate_90, rotate_angle
+from scanner.editor import (
+    SAUVOLA_AVAILABLE,
+    _remove_shadows_division,
+    estimate_skew_angle,
+    rotate_90,
+    rotate_angle,
+)
 from scanner.exceptions import OCREngineError
-
-if SAUVOLA_AVAILABLE:
-    from skimage.filters import threshold_sauvola
+from scanner.text_refiner import refine_ocr_text
 
 OCRMode = Literal["auto", "standard", "handwriting", "math"]
 LineKind = Literal["text", "handwriting", "math", "mixed"]
@@ -108,6 +113,7 @@ class OCRResult:
     applied_rotation_deg: int = 0
     engine_detail: str = "Tesseract 5 (NFC)"
     ocr_mode: OCRMode = "standard"
+    refine_notes: list[str] = field(default_factory=list)
 
 
 _INLINE_LATEX_RE = re.compile(r"\$\$.+?\$\$|\$[^$\n]+\$|\\\[.+?\\\]|\\\(.+?\\\)")
@@ -247,19 +253,12 @@ def _resolve_tessdata_dir_flag(lang: str) -> str:
 
 
 def _smooth_background_norm(gray: np.ndarray) -> np.ndarray:
-    """Normalize uneven illumination gently while keeping Vietnamese diacritics sharp."""
+    """Normalize uneven illumination quickly via 0.25x background estimate while keeping thin math bars crisp."""
     h, w = gray.shape[:2]
-    morph_k = max(9, (min(h, w) // 75) | 1)
-    closed = cv2.morphologyEx(
-        gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (morph_k, morph_k))
-    )
-    sigma = max(18.0, min(h, w) / 14.0)
-    bg = cv2.GaussianBlur(closed, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    norm = (gray.astype(np.float32) / np.maximum(bg.astype(np.float32), 1.0)) * 255.0
-    norm_u8 = np.clip(norm, 0, 255).astype(np.uint8)
-
-    lo = float(np.percentile(norm_u8, 1.0))
-    hi = float(np.percentile(norm_u8, 93.0))
+    norm_u8 = _remove_shadows_division(gray, suppress_creases=False)
+    sample = norm_u8[::4, ::4] if min(h, w) >= 200 else norm_u8
+    lo = float(np.percentile(sample, 1.0))
+    hi = float(np.percentile(sample, 93.0))
     if hi > lo + 12.0:
         stretched = np.clip((norm_u8.astype(np.float32) - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
         return stretched
@@ -286,8 +285,8 @@ def prepare_for_ocr(
             (int(round(w * scale)), int(round(h * scale))),
             interpolation=cv2.INTER_CUBIC,
         )
-    elif max(w, h) > 2600:
-        scale = 2400.0 / float(max(w, h))
+    elif max(w, h) > 2200:
+        scale = 2000.0 / float(max(w, h))
         working = cv2.resize(
             bgr,
             (int(round(w * scale)), int(round(h * scale))),
@@ -301,6 +300,8 @@ def prepare_for_ocr(
         gray = _smooth_background_norm(gray)
 
     if use_sauvola and SAUVOLA_AVAILABLE:
+        from skimage.filters import threshold_sauvola
+
         win_size = max(15, (min(gray.shape[:2]) // 28) | 1)
         if win_size % 2 == 0:
             win_size += 1
@@ -331,6 +332,10 @@ def _validate_language_string(lang: str, available: list[str]) -> None:
 def _detect_osd_rotation(bgr: np.ndarray) -> tuple[int, float]:
     try:
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+        gh, gw = gray.shape[:2]
+        if max(gh, gw) > 1800:
+            scale = 1600.0 / float(max(gh, gw))
+            gray = cv2.resize(gray, (max(1, int(round(gw * scale))), max(1, int(round(gh * scale)))), interpolation=cv2.INTER_AREA)
         osd_raw = pytesseract.image_to_osd(gray, config="--psm 0", timeout=8)
         match = re.search(r"Rotate:\s*(\d+)", osd_raw)
         conf_match = re.search(r"Orientation confidence:\s*([0-9.]+)", osd_raw)
@@ -361,7 +366,7 @@ def _single_ocr_pass(
     config = f"--oem 3 --psm {int(psm)} -c preserve_interword_spaces=1 {tessdata_flag}".strip()
 
     try:
-        text = pytesseract.image_to_string(ocr_input, lang=lang, config=config, timeout=30)
+        # Single Tesseract call retrieves both word boxes/confidences AND line structure (2x faster).
         data = pytesseract.image_to_data(
             ocr_input,
             lang=lang,
@@ -388,7 +393,12 @@ def _single_ocr_pass(
 
     words: list[OCRWord] = []
     confs: list[float] = []
+    line_tokens: dict[tuple[int, int, int], list[str]] = {}
     n_items = len(data.get("text", []))
+    blocks = data.get("block_num", [1] * n_items)
+    pars = data.get("par_num", [1] * n_items)
+    lines = data.get("line_num", [1] * n_items)
+
     for i in range(n_items):
         raw_word = unicodedata.normalize("NFC", str(data["text"][i]).strip())
         try:
@@ -412,9 +422,12 @@ def _single_ocr_pass(
             )
         )
         confs.append(conf)
+        lkey = (int(blocks[i]), int(pars[i]), int(lines[i]))
+        line_tokens.setdefault(lkey, []).append(raw_word)
 
+    reconstructed_lines = [" ".join(toks) for toks in line_tokens.values() if toks]
     mean_conf = float(np.mean(confs)) if confs else 0.0
-    normalized_text = unicodedata.normalize("NFC", text.strip())
+    normalized_text = unicodedata.normalize("NFC", "\n".join(reconstructed_lines).strip())
     return normalized_text, words, mean_conf
 
 
@@ -821,8 +834,10 @@ def _get_math_ocr_bundle() -> tuple[object, object, dict[int, str], set[int]]:
             specials = {int(t["id"]) for t in tok_data.get("added_tokens", [])}
             specials.update({0, 1, 2, 3, 4})
 
-            enc = ort.InferenceSession(str(model_dir / "encoder_model.onnx"), providers=["CPUExecutionProvider"])
-            dec = ort.InferenceSession(str(model_dir / "decoder_model.onnx"), providers=["CPUExecutionProvider"])
+            opts = ort.SessionOptions()
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            enc = ort.InferenceSession(str(model_dir / "encoder_model.onnx"), sess_options=opts, providers=["CPUExecutionProvider"])
+            dec = ort.InferenceSession(str(model_dir / "decoder_model.onnx"), sess_options=opts, providers=["CPUExecutionProvider"])
             _MATH_BUNDLE = (enc, dec, id_to_tok, specials)
             return _MATH_BUNDLE
         except Exception as exc:
@@ -939,7 +954,7 @@ def _split_math_line_bands(bgr: np.ndarray) -> list[tuple[int, int, int, int]]:
     return [(0, max(0, y1 - pad), w, min(h, y2 + pad)) for y1, y2 in merged]
 
 
-def _infer_single_math_latex(bgr: np.ndarray) -> tuple[str, float]:
+def _infer_single_math_latex(bgr: np.ndarray, *, max_steps: int = 96) -> tuple[str, float]:
     """Run Pix2Text-MFR ONNX encoder-decoder on one formula crop."""
     enc, dec, id_to_tok, specials = _get_math_ocr_bundle()
     cropped = _crop_ink_margin(bgr)
@@ -951,7 +966,7 @@ def _infer_single_math_latex(bgr: np.ndarray) -> tuple[str, float]:
     enc_out = enc.run(None, {"pixel_values": pixel_values})[0]  # type: ignore[attr-defined]
     ids = [2]
     probs: list[float] = []
-    for _ in range(180):
+    for _ in range(max_steps):
         logits = dec.run(  # type: ignore[attr-defined]
             None,
             {"input_ids": np.array([ids], dtype=np.int64), "encoder_hidden_states": enc_out},
@@ -1015,8 +1030,10 @@ def _get_pp_formulanet_bundle() -> tuple[object, object, dict[int, str], set[int
             specials = {int(t["id"]) for t in tok_data.get("added_tokens", [])}
             specials.update({0, 1, 2})
 
-            enc = ort.InferenceSession(str(model_dir / "encoder.onnx"), providers=["CPUExecutionProvider"])
-            dec = ort.InferenceSession(str(model_dir / "decoder_model_merged.onnx"), providers=["CPUExecutionProvider"])
+            opts = ort.SessionOptions()
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            enc = ort.InferenceSession(str(model_dir / "encoder.onnx"), sess_options=opts, providers=["CPUExecutionProvider"])
+            dec = ort.InferenceSession(str(model_dir / "decoder_model_merged.onnx"), sess_options=opts, providers=["CPUExecutionProvider"])
             past_names = [inp.name for inp in dec.get_inputs() if inp.name.startswith("past_")]
             _PP_FORMULANET_BUNDLE = (enc, dec, id_to_tok, specials, past_names)
             return _PP_FORMULANET_BUNDLE
@@ -1050,7 +1067,7 @@ def _infer_single_pp_formulanet_latex(bgr: np.ndarray) -> tuple[str, float]:
     cur_ids = np.array([[2]], dtype=np.int64)
     generated_ids: list[int] = []
 
-    for _ in range(384):
+    for _ in range(220):
         feed: dict[str, np.ndarray] = {"ids": cur_ids, "enc": enc_out, **past_kv}
         outputs = dec.run(None, feed)  # type: ignore[attr-defined]
         tok_out = outputs[0]
@@ -1161,7 +1178,7 @@ _INLINE_MATH_ADJ_RE = re.compile(r"^(?:[A-Za-z](?:_[0-9a-zA-Z]+)?|[=<>+\-±×÷�
 
 
 def _build_binary_ink_mask(gray: np.ndarray) -> np.ndarray:
-    """Create fast foreground ink mask (255 = ink, 0 = paper) resilient to shadows."""
+    """Create crisp foreground ink mask (255 = ink, 0 = paper) preserving thin 1px fraction bars."""
     block_sz = max(21, (min(gray.shape[:2]) // 32) | 1)
     if block_sz % 2 == 0:
         block_sz += 1
@@ -1299,10 +1316,9 @@ def _find_math_regions(
             continue
         box_area = max(1, cw * ch)
 
-        # 1) Fraction bar (vinculum): thin horizontal stroke with ink BOTH above AND below.
         if (
             ch <= max(6, int(med_h * 0.36))
-            and max(18, int(med_h * 0.90)) <= cw <= int(img_w * 0.32)
+            and max(18, int(med_h * 0.90)) <= cw <= int(img_w * 0.28)
             and (cw / max(1.0, float(ch))) >= 2.8
             and (carea / float(box_area)) >= 0.45
         ):
@@ -1434,7 +1450,7 @@ def _find_math_regions(
         expanded.append((nx1, ny1, nx2, ny2))
 
     expanded.sort(key=lambda b: (round(b[1] / max(12.0, med_h)), b[0]))
-    return expanded[:16]
+    return expanded[:8]
 
 
 def _infer_math_crop_best(
@@ -1505,10 +1521,10 @@ def run_auto_ocr(
                 best_bgr = cand_osd
                 applied_rot = osd_rot
 
-    if enhance:
+    if enhance and (best_conf < 85.0 or len(best_words) < 8):
         try:
             skew = estimate_skew_angle(working_bgr)
-            if 0.6 <= abs(skew) <= 12.0:
+            if 0.8 <= abs(skew) <= 12.0:
                 deskewed = rotate_angle(working_bgr, skew, expand=True)
                 d_text, d_words, d_conf = _single_ocr_pass(
                     deskewed, lang=lang, psm=psm, enhance=enhance, binarize=False
@@ -1521,7 +1537,7 @@ def run_auto_ocr(
         except Exception:
             pass
 
-    if enhance and (best_conf < 72.0 or len(best_words) < 6):
+    if enhance and (best_conf < 70.0 or len(best_words) < 6):
         candidates: list[tuple[int, bool, bool]] = []
         if psm != 6:
             candidates.append((6, False, False))
@@ -1535,6 +1551,8 @@ def run_auto_ocr(
             c_score = _score_ocr_quality(c_words, c_conf)
             if c_score > best_score:
                 best_text, best_words, best_conf, best_score = c_text, c_words, c_conf, c_score
+                if c_conf >= 78.0 and len(c_words) >= 8:
+                    break
 
     src_h, src_w = best_bgr.shape[:2]
     gray = cv2.cvtColor(best_bgr, cv2.COLOR_BGR2GRAY) if best_bgr.ndim == 3 else best_bgr.copy()
@@ -1558,8 +1576,8 @@ def run_auto_ocr(
             math_res.engine_detail = f"Auto -> {math_res.engine_detail}"
             return math_res
 
-    # 2) Full-page Handwriting route when Tesseract prose quality is poor and no 2D math structure exists
-    if not math_boxes and (best_conf < 56.0 or prose_good < 5):
+    # 2) Full-page Handwriting route strictly when Tesseract cannot read printed prose and no 2D math exists
+    if not math_boxes and best_conf < 46.0 and prose_good < 4:
         try:
             hw_res = run_handwriting_ocr(best_bgr, enhance=enhance, draw_boxes=draw_boxes)
             if hw_res.text and (hw_res.mean_confidence >= max(46.0, best_conf + 6.0)):
@@ -1570,59 +1588,41 @@ def run_auto_ocr(
         except OCREngineError:
             pass
 
-    # 3) Mixed Full-Page Fusion: Keep Printed Words outside Math Boxes + Recognize Math Crops
+    # 3) Mixed Full-Page Fusion: Fast Pix2Text-MFR on inline formulas (time-budgeted at 7.5s so noisy pages never hang)
     working_norm_bgr = cv2.cvtColor(norm_gray, cv2.COLOR_GRAY2BGR)
     kept_words: list[OCRWord] = []
-    for w_item in best_words:
-        w_box = (w_item.left, w_item.top, w_item.left + w_item.width, w_item.top + w_item.height)
-        if any(_box_overlaps(w_box, ill, pad=2) for ill in ill_boxes):
-            continue
-        cx = w_item.left + 0.5 * w_item.width
-        cy = w_item.top + 0.5 * w_item.height
-        inside_math = False
-        near_math = False
-        for mx1, my1, mx2, my2 in math_boxes:
-            if (mx1 - 8) <= cx <= (mx2 + 8) and (my1 - 6) <= cy <= (my2 + 6):
-                inside_math = True
-                break
-            if (mx1 - 24) <= cx <= (mx2 + 24) and (my1 - 6) <= cy <= (my2 + 6):
-                near_math = True
-        if inside_math:
-            continue
-        # Suppress low-confidence/stray 1-char punctuation glitches adjacent to tall math expressions
-        if near_math and (w_item.confidence < 45.0 or (len(w_item.text) == 1 and not w_item.text.isalnum())):
-            continue
-        kept_words.append(w_item)
-
+    processed_math_boxes: list[tuple[int, int, int, int]] = []
     math_words: list[OCRWord] = []
     used_math_models: set[str] = set()
+    math_deadline = time.perf_counter() + 7.5
+
     for mx1, my1, mx2, my2 in math_boxes:
+        if processed_math_boxes and time.perf_counter() > math_deadline:
+            break
         crop = working_norm_bgr[my1:my2, mx1:mx2]
         padded = cv2.copyMakeBorder(crop, 12, 12, 14, 14, cv2.BORDER_CONSTANT, value=(255, 255, 255))
-        is_tall = (my2 - my1) >= max(68, int(med_h * 3.1))
+        is_tall = (my2 - my1) >= max(85, int(med_h * 4.2))
         if math_engine == "pix2text" or not is_tall:
-            latex, m_conf = _infer_single_math_latex(padded)
+            latex, m_conf = _infer_single_math_latex(padded, max_steps=85)
             model_tag = "Pix2Text-MFR"
-            if not latex and math_engine != "pix2text":
+        else:
+            # Prefer fast Pix2Text-MFR first if budget is tight; use PP-FormulaNet-L only if budget allows.
+            if time.perf_counter() + 4.0 < math_deadline:
                 latex, m_conf = _infer_single_pp_formulanet_latex(padded)
                 model_tag = "PP-FormulaNet-L"
-        else:
-            latex, m_conf = _infer_single_pp_formulanet_latex(padded)
-            model_tag = "PP-FormulaNet-L"
+            else:
+                latex, m_conf = _infer_single_math_latex(padded, max_steps=85)
+                model_tag = "Pix2Text-MFR"
             if not latex:
-                latex, m_conf = _infer_single_math_latex(padded)
+                latex, m_conf = _infer_single_math_latex(padded, max_steps=85)
                 model_tag = "Pix2Text-MFR"
         if not latex:
             continue
         used_math_models.add(model_tag)
-        has_inline_prose = any(
-            not (w.top + w.height < my1 or w.top > my2)
-            for w in kept_words
-        )
-        formatted = f"${latex}$" if has_inline_prose else f"$${latex}$$"
+        processed_math_boxes.append((mx1, my1, mx2, my2))
         math_words.append(
             OCRWord(
-                text=formatted,
+                text=latex,
                 left=mx1,
                 top=my1,
                 width=max(1, mx2 - mx1),
@@ -1632,15 +1632,41 @@ def run_auto_ocr(
             )
         )
 
+    for w_item in best_words:
+        w_box = (w_item.left, w_item.top, w_item.left + w_item.width, w_item.top + w_item.height)
+        if any(_box_overlaps(w_box, ill, pad=2) for ill in ill_boxes):
+            continue
+        cx = w_item.left + 0.5 * w_item.width
+        cy = w_item.top + 0.5 * w_item.height
+        inside_math = False
+        near_math = False
+        for mx1, my1, mx2, my2 in processed_math_boxes:
+            if (mx1 - 8) <= cx <= (mx2 + 8) and (my1 - 6) <= cy <= (my2 + 6):
+                inside_math = True
+                break
+            if (mx1 - 24) <= cx <= (mx2 + 24) and (my1 - 6) <= cy <= (my2 + 6):
+                near_math = True
+        if inside_math:
+            continue
+        if near_math and (w_item.confidence < 45.0 or (len(w_item.text) == 1 and not w_item.text.isalnum())):
+            continue
+        kept_words.append(w_item)
+
+    for mw in math_words:
+        my1, my2 = mw.top, mw.top + mw.height
+        has_inline_prose = any(not (w.top + w.height < my1 or w.top > my2) for w in kept_words)
+        mw.text = f"${mw.text}$" if has_inline_prose else f"$${mw.text}$$"
+
     fused_words = kept_words + math_words
     built_lines = _build_lines_from_words(fused_words)
 
-    # 4) Selective Per-Line Handwriting Rescue ONLY when weak low-confidence lines exist (avoids loading PyTorch unnecessarily)
-    has_weak_prose = any(
-        ln.kind == "text" and ln.confidence < 48.0 and ln.width >= 40 and 12 <= ln.height <= 140
+    # 4) Selective Per-Line Handwriting Rescue ONLY on sparse/illegible pages (never stalls clean printed pages)
+    weak_candidates = [
+        ln
         for ln in built_lines
-    )
-    viet_pred = _get_vietocr() if has_weak_prose else None
+        if ln.kind == "text" and ln.confidence < 42.0 and ln.width >= 40 and 12 <= ln.height <= 140
+    ]
+    viet_pred = _get_vietocr() if (weak_candidates and len(weak_candidates) <= 4 and prose_good < 12) else None
     if viet_pred is not None and built_lines:
         rescued_lines: list[OCRLine] = []
         updated_words_map: dict[int, OCRWord] = {}
@@ -1737,6 +1763,41 @@ def run_auto_ocr(
     )
 
 
+def _apply_smart_refinement(
+    result: OCRResult,
+    *,
+    lang_hint: str,
+    reflow_paragraphs: bool = False,
+) -> OCRResult:
+    """Apply smart post-OCR text refinement to an OCRResult and keep line/word metrics synced."""
+    if not result.text or not result.text.strip():
+        return result
+    report = refine_ocr_text(
+        result.text,
+        lang_hint=lang_hint,
+        reflow_paragraphs=reflow_paragraphs,
+    )
+    if not report.refined_text:
+        return result
+    updated_lines = analyze_text_lines(report.refined_text, default_conf=result.mean_confidence)
+    # Keep per-line original kind/confidence when line count matches cleanly
+    if len(updated_lines) == len(result.lines):
+        for orig_ln, new_ln in zip(result.lines, updated_lines):
+            new_ln.kind = orig_ln.kind
+            new_ln.confidence = orig_ln.confidence
+            new_ln.left = orig_ln.left
+            new_ln.top = orig_ln.top
+            new_ln.width = orig_ln.width
+            new_ln.height = orig_ln.height
+    result.text = report.refined_text
+    result.char_count = len(report.refined_text)
+    result.lines = updated_lines
+    if updated_lines:
+        result.word_count = sum(ln.word_count for ln in updated_lines)
+    result.refine_notes = report.applied_fixes
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Unified OCR entry point
 # ---------------------------------------------------------------------------
@@ -1751,13 +1812,14 @@ def run_ocr(
     tesseract_path: str | None = None,
     draw_boxes: bool = True,
     math_engine: Literal["pp-formulanet", "pix2text"] = "pp-formulanet",
+    auto_refine: bool = True,
 ) -> OCRResult:
     """Run OCR in 'auto' (Hybrid), 'standard' (Tesseract), 'handwriting' (VietOCR/RapidOCR), or 'math' (LaTeX)."""
     if bgr is None or bgr.size == 0:
         raise OCREngineError("Ảnh đầu vào cho OCR bị trống.")
 
     if ocr_mode == "auto":
-        return run_auto_ocr(
+        res = run_auto_ocr(
             bgr,
             lang=lang,
             psm=psm,
@@ -1767,9 +1829,11 @@ def run_ocr(
             draw_boxes=draw_boxes,
             math_engine=math_engine,
         )
+        return _apply_smart_refinement(res, lang_hint=lang) if auto_refine else res
 
     if ocr_mode == "handwriting":
-        return run_handwriting_ocr(bgr, enhance=enhance, draw_boxes=draw_boxes)
+        res = run_handwriting_ocr(bgr, enhance=enhance, draw_boxes=draw_boxes)
+        return _apply_smart_refinement(res, lang_hint="vie") if auto_refine else res
 
     if ocr_mode == "math":
         return run_math_ocr(bgr, enhance=enhance, draw_boxes=draw_boxes, math_engine=math_engine)
@@ -1802,10 +1866,10 @@ def run_ocr(
                 best_bgr = cand_osd
                 applied_rot = osd_rot
 
-    if enhance:
+    if enhance and (best_conf < 85.0 or len(best_words) < 8):
         try:
             skew = estimate_skew_angle(working_bgr)
-            if 0.6 <= abs(skew) <= 12.0:
+            if 0.8 <= abs(skew) <= 12.0:
                 deskewed = rotate_angle(working_bgr, skew, expand=True)
                 d_text, d_words, d_conf = _single_ocr_pass(
                     deskewed, lang=lang, psm=psm, enhance=enhance, binarize=False
@@ -1818,7 +1882,7 @@ def run_ocr(
         except Exception:
             pass
 
-    if enhance and (best_conf < 72.0 or len(best_words) < 6):
+    if enhance and (best_conf < 70.0 or len(best_words) < 6):
         candidates_to_try: list[tuple[int, bool, bool, str]] = []
         if psm != 6:
             candidates_to_try.append((6, False, False, "Tesseract 5 (Grayscale + PSM 6 + NFC)"))
@@ -1834,6 +1898,8 @@ def run_ocr(
             if c_score > best_score:
                 best_text, best_words, best_conf, best_score = c_text, c_words, c_conf, c_score
                 engine_detail = c_label
+                if c_conf >= 78.0 and len(c_words) >= 8:
+                    break
 
     # Only brute-force 90/270/180 when 0° truly failed (<5 words or <28% conf) and a rotated view reads cleanly.
     if auto_orient and applied_rot == 0 and (best_conf < 28.0 or len(best_words) < 5):
@@ -1865,7 +1931,7 @@ def run_ocr(
     built_lines = _build_lines_from_words(best_words, best_text)
     annotated = _draw_word_boxes(best_bgr, best_words) if draw_boxes else None
 
-    return OCRResult(
+    out_res = OCRResult(
         text=best_text,
         language=lang,
         mean_confidence=round(best_conf, 1),
@@ -1881,3 +1947,4 @@ def run_ocr(
         engine_detail=engine_detail,
         ocr_mode="standard",
     )
+    return _apply_smart_refinement(out_res, lang_hint=lang) if auto_refine else out_res

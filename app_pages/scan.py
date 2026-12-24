@@ -40,6 +40,7 @@ from scanner.ocr_engine import (
 from scanner.pdf_exporter import PageSizeMode, PDFExportReport, export_images_to_pdf
 from scanner.samples import generate_sample_cases
 from scanner.storage import save_scanned_document
+from scanner.text_refiner import refine_ocr_text
 from scanner.translator import SOURCE_LANGUAGES, TARGET_LANGUAGES, translate_text
 
 logger = get_scanner_logger(__name__)
@@ -64,8 +65,78 @@ def _cached_samples():
 @st.cache_data(max_entries=16, show_spinner=False)
 def _cached_load_and_detect(image_bytes: bytes, filename: str):
     loaded = load_image_from_bytes(image_bytes, filename)
-    detection = detect_document_corners(loaded.bgr, return_debug=True)
+    detection = detect_document_corners(loaded.bgr, return_debug=False)
     return loaded, detection
+
+
+@st.cache_data(max_entries=12, show_spinner=False)
+def _cached_edit_pipeline(
+    source_sig: str,
+    _source_bgr: np.ndarray,
+    corners_key: tuple[tuple[float, float], ...],
+    cfg_key: tuple[int, float, float, float, float, float, int, float, float, str, bool],
+) -> np.ndarray:
+    corners_arr = np.asarray(corners_key, dtype=np.float32)
+    warped_bgr = four_point_transform(_source_bgr, corners_arr)
+    edit_cfg = EditConfig(
+        rotate_90_steps=cfg_key[0],
+        fine_angle_deg=cfg_key[1],
+        crop_top_pct=cfg_key[2],
+        crop_bottom_pct=cfg_key[3],
+        crop_left_pct=cfg_key[4],
+        crop_right_pct=cfg_key[5],
+        brightness=cfg_key[6],
+        contrast=cfg_key[7],
+        sharpness=cfg_key[8],
+        scan_mode=cfg_key[9],  # type: ignore[arg-type]
+        flatten_wrinkles=cfg_key[10],
+    )
+    return apply_edit_pipeline(warped_bgr, edit_cfg)
+
+
+@st.cache_data(max_entries=12, show_spinner=False)
+def _cached_preview_bytes(edit_key: str, _bgr: np.ndarray, max_dim: int = 1150) -> bytes:
+    import cv2
+
+    h, w = _bgr.shape[:2]
+    if max(h, w) > max_dim:
+        scale = max_dim / float(max(h, w))
+        view = cv2.resize(
+            _bgr,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        view = _bgr
+    return encode_image_bytes(view, ".jpg", quality=88)
+
+
+@st.cache_data(max_entries=8, show_spinner=False)
+def _cached_png_download_bytes(edit_key: str, _bgr: np.ndarray) -> bytes:
+    return encode_image_bytes(_bgr, ".png")
+
+
+@st.cache_data(max_entries=8, show_spinner=False)
+def _cached_run_ocr(
+    edit_key: str,
+    _target_bgr: np.ndarray,
+    lang: str,
+    enhance: bool,
+    auto_orient: bool,
+    tess_path: str | None,
+    ocr_mode: OCRMode,
+    auto_refine: bool = True,
+) -> OCRResult:
+    return run_ocr(
+        _target_bgr,
+        lang=lang,
+        enhance=enhance,
+        auto_orient=auto_orient,
+        ocr_mode=ocr_mode,
+        tesseract_path=tess_path,
+        draw_boxes=True,
+        auto_refine=auto_refine,
+    )
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -94,7 +165,8 @@ def _ensure_scan_state() -> None:
         "scan_crop_right": 0.0,
         "scan_brightness": 0,
         "scan_contrast": 1.0,
-        "scan_sharpness": 0.2,
+        "scan_sharpness": 0.35,
+        "scan_flatten_wrinkles": True,
         "scan_mode": "enhance_color",
         "ocr_mode": "auto",
         "studio_step": "1. Cắt & Xoay",
@@ -113,7 +185,8 @@ def _reset_edits() -> None:
     st.session_state.scan_crop_right = 0.0
     st.session_state.scan_brightness = 0
     st.session_state.scan_contrast = 1.0
-    st.session_state.scan_sharpness = 0.2
+    st.session_state.scan_sharpness = 0.35
+    st.session_state.scan_flatten_wrinkles = True
     st.session_state.scan_mode = "enhance_color"
 
 
@@ -132,16 +205,20 @@ def _run_ocr_and_store(
     auto_orient: bool,
     tess_path: str | None,
     ocr_mode: OCRMode = "standard",
+    edit_key: str = "",
+    auto_refine: bool = True,
 ) -> bool:
     try:
-        ocr_res: OCRResult = run_ocr(
+        cache_sig = edit_key or f"{target_bgr.shape}:{hashlib.blake2b(np.ascontiguousarray(target_bgr[::8, ::8]).tobytes(), digest_size=8).hexdigest()}"
+        ocr_res: OCRResult = _cached_run_ocr(
+            cache_sig,
             target_bgr,
             lang=lang,
             enhance=enhance,
             auto_orient=auto_orient,
+            tess_path=tess_path,
             ocr_mode=ocr_mode,
-            tesseract_path=tess_path,
-            draw_boxes=True,
+            auto_refine=auto_refine,
         )
         st.session_state.scan_ocr_result = ocr_res
         st.session_state.scan_ocr_text_edit = ocr_res.text
@@ -369,13 +446,17 @@ with col_studio:
                     st.session_state.scan_rotate_90 = (st.session_state.scan_rotate_90 + 1) % 4
 
             view_debug = st.toggle("Xem ảnh biên cạnh xử lý (Canny)", value=False, key="toggle_canny_view")
-            if view_debug and det_res.debug_edges is not None:
-                st.image(
-                    det_res.debug_edges,
-                    caption="Bản đồ biên cạnh Canny dùng để tìm khung tài liệu",
-                    alt="Biên cạnh trắng đen phát hiện được từ ảnh gốc",
-                    width="stretch",
-                )
+            if view_debug:
+                if det_res.debug_edges is None:
+                    det_res = detect_document_corners(loaded_img.bgr, return_debug=True)
+                    st.session_state.scan_detection = det_res
+                if det_res.debug_edges is not None:
+                    st.image(
+                        det_res.debug_edges,
+                        caption="Bản đồ biên cạnh Canny dùng để tìm khung tài liệu",
+                        alt="Biên cạnh trắng đen phát hiện được từ ảnh gốc",
+                        width="stretch",
+                    )
             else:
                 current_corners = corner_editor(
                     loaded_img.bgr,
@@ -399,6 +480,11 @@ with col_studio:
                 options=mode_keys,
                 format_func=lambda m: SCAN_MODE_LABELS[m],
                 key="scan_mode",
+            )
+            st.toggle(
+                "Trải phẳng giấy nhăn bằng AI (UVDoc + nắn dòng cong)",
+                value=True,
+                key="scan_flatten_wrinkles",
             )
 
             with st.container(horizontal=True, vertical_alignment="center"):
@@ -440,24 +526,26 @@ with col_studio:
                         st.slider("Cắt dưới (%)", 0.0, 35.0, step=0.5, key="scan_crop_bottom")
                         st.slider("Cắt phải (%)", 0.0, 35.0, step=0.5, key="scan_crop_right")
 
-        # Compute live warped + edited image inside studio container so Tabs 3, 4 and Preview share it
+        # Compute cached warped + edited image inside studio container so Tabs 3, 4 and Preview share it instantly
         edited_bgr: np.ndarray | None = None
         edit_error: DocumentScanError | None = None
+        corners_key = tuple((round(float(x), 1), round(float(y), 1)) for x, y in order_points(current_corners))
+        cfg_key = (
+            int(st.session_state.scan_rotate_90),
+            float(st.session_state.scan_fine_angle),
+            float(st.session_state.scan_crop_top),
+            float(st.session_state.scan_crop_bottom),
+            float(st.session_state.scan_crop_left),
+            float(st.session_state.scan_crop_right),
+            int(st.session_state.scan_brightness),
+            float(st.session_state.scan_contrast),
+            float(st.session_state.scan_sharpness),
+            str(st.session_state.scan_mode),
+            bool(st.session_state.scan_flatten_wrinkles),
+        )
+        edit_cache_key = f"{sig}:{corners_key}:{cfg_key}"
         try:
-            warped_bgr = four_point_transform(loaded_img.bgr, current_corners)
-            edit_cfg = EditConfig(
-                rotate_90_steps=int(st.session_state.scan_rotate_90),
-                fine_angle_deg=float(st.session_state.scan_fine_angle),
-                crop_top_pct=float(st.session_state.scan_crop_top),
-                crop_bottom_pct=float(st.session_state.scan_crop_bottom),
-                crop_left_pct=float(st.session_state.scan_crop_left),
-                crop_right_pct=float(st.session_state.scan_crop_right),
-                brightness=int(st.session_state.scan_brightness),
-                contrast=float(st.session_state.scan_contrast),
-                sharpness=float(st.session_state.scan_sharpness),
-                scan_mode=st.session_state.scan_mode,
-            )
-            edited_bgr = apply_edit_pipeline(warped_bgr, edit_cfg)
+            edited_bgr = _cached_edit_pipeline(sig, loaded_img.bgr, corners_key, cfg_key)
         except DocumentScanError as err:
             edit_error = err
 
@@ -504,6 +592,11 @@ with col_studio:
                     ocr_enhance = st.toggle("Khử bóng trước OCR", value=True, key="ocr_enhance_toggle")
                 ocr_auto_orient = False
 
+            auto_refine_on = st.toggle(
+                "Tự động tinh chỉnh văn bản thông minh sau OCR (sửa lỗi dấu Việt, nhiễu ký tự & LaTeX)",
+                value=True,
+                key="ocr_auto_refine_toggle",
+            )
             run_disabled = (edited_bgr is None) or (
                 selected_ocr_mode in ("auto", "standard") and ocr_init_err is not None
             )
@@ -523,6 +616,8 @@ with col_studio:
                         ocr_auto_orient,
                         tess_override,
                         ocr_mode=selected_ocr_mode,
+                        edit_key=edit_cache_key,
+                        auto_refine=auto_refine_on,
                     )
 
             curr_ocr: OCRResult | None = st.session_state.scan_ocr_result
@@ -536,6 +631,8 @@ with col_studio:
                 m3.metric("Số ký tự", str(curr_ocr.char_count), border=True, height="stretch")
                 m4.metric("Độ tin cậy", f"{curr_ocr.mean_confidence:.1f}%", border=True, height="stretch")
                 st.caption(f"Định tuyến OCR: `{curr_ocr.engine_detail}`")
+                if curr_ocr.refine_notes:
+                    st.caption(f"Tinh chỉnh thông minh: {' • '.join(curr_ocr.refine_notes)}")
 
                 for w_msg in curr_ocr.warnings:
                     st.warning(w_msg, icon=":material/warning:")
@@ -575,11 +672,38 @@ with col_studio:
                             st.session_state["_pending_ocr_mode"] = "math"
                             st.rerun()
 
+            pending_refined_txt = st.session_state.pop("_pending_refined_ocr_text", None)
+            if pending_refined_txt is not None:
+                st.session_state.scan_ocr_text_edit = pending_refined_txt
+
             edited_ocr_text = st.text_area(
                 "Văn bản / LaTeX đã quét (có thể sửa hoặc dán thêm trước khi dịch)",
                 height=180,
                 key="scan_ocr_text_edit",
             )
+            with st.container(horizontal=True, vertical_alignment="center"):
+                reflow_opt = st.toggle(
+                    "Ghép dòng ngắt quãng khi tinh chỉnh",
+                    value=False,
+                    key="refine_reflow_toggle",
+                )
+                if st.button(
+                    "Tinh chỉnh thông minh",
+                    icon=":material/auto_fix_high:",
+                    disabled=not edited_ocr_text.strip(),
+                    key="manual_smart_refine_btn",
+                ):
+                    rep = refine_ocr_text(
+                        edited_ocr_text,
+                        lang_hint=ocr_lang,
+                        reflow_paragraphs=reflow_opt,
+                    )
+                    st.session_state["_pending_refined_ocr_text"] = rep.refined_text
+                    if rep.applied_fixes:
+                        st.toast(f"Đã tinh chỉnh: {', '.join(rep.applied_fixes)}", icon=":material/check_circle:")
+                    else:
+                        st.toast("Văn bản đã sạch và chuẩn.", icon=":material/check_circle:")
+                    st.rerun()
 
             # Live line-by-line word counter & content classifier table
             if edited_ocr_text.strip():
@@ -905,8 +1029,13 @@ with col_preview:
                 if show_ocr_boxes and curr_ocr is not None and curr_ocr.annotated_bgr is not None
                 else edited_bgr
             )
+            preview_sig = (
+                f"{edit_cache_key}:boxes:{len(curr_ocr.words)}:{curr_ocr.char_count}"
+                if show_ocr_boxes and curr_ocr is not None and curr_ocr.annotated_bgr is not None
+                else edit_cache_key
+            )
             st.image(
-                bgr_to_rgb(display_bgr),
+                _cached_preview_bytes(preview_sig, display_bgr),
                 caption=f"{SCAN_MODE_LABELS[st.session_state.scan_mode]} • {ew}×{eh} px",
                 alt="Bản xem trước trang tài liệu sau khi cắt phẳng và áp dụng bộ lọc",
                 width="stretch",
@@ -947,12 +1076,14 @@ with col_preview:
                             st.session_state.get("ocr_auto_orient_toggle", True),
                             tess_override,
                             ocr_mode=curr_ocr_mode,
+                            edit_key=edit_cache_key,
+                            auto_refine=st.session_state.get("ocr_auto_refine_toggle", True),
                         )
                     if ok:
                         st.session_state["_pending_studio_step"] = "3. OCR & Dịch"
                         st.rerun()
 
-                png_bytes = encode_image_bytes(edited_bgr, ".png")
+                png_bytes = _cached_png_download_bytes(edit_cache_key, edited_bgr)
                 st.download_button(
                     "Tải PNG",
                     data=png_bytes,

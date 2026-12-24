@@ -453,6 +453,77 @@ def _refine_corners_subpix(gray: np.ndarray, corners: np.ndarray) -> np.ndarray:
     return corners
 
 
+def _snap_quad_edges_to_gradients(
+    grad_mag: np.ndarray,
+    gray: np.ndarray,
+    quad: np.ndarray,
+    img_w: int,
+    img_h: int,
+) -> np.ndarray:
+    """Refine predicted quad vertices by fitting lines along true strong paper boundary gradients."""
+    ordered = order_points(quad)
+    base_support = _edge_gradient_support(grad_mag, ordered)
+    grad_thresh = max(18.0, float(np.percentile(grad_mag, 85)) * 0.45)
+    search_rad = max(5, min(11, min(img_w, img_h) // 85))
+
+    fitted_lines: list[tuple[float, float, float, float] | None] = []
+    for i in range(4):
+        p1 = ordered[i]
+        p2 = ordered[(i + 1) % 4]
+        edge_vec = p2 - p1
+        edge_len = float(np.linalg.norm(edge_vec))
+        if edge_len < 20.0:
+            fitted_lines.append(None)
+            continue
+        normal = np.array([-edge_vec[1], edge_vec[0]], dtype=np.float32) / edge_len
+        pts_fit: list[tuple[float, float]] = []
+        for t in np.linspace(0.14, 0.86, 24):
+            base_pt = p1 * (1.0 - float(t)) + p2 * float(t)
+            best_val = -1.0
+            best_pt: tuple[float, float] | None = None
+            for d in range(-search_rad, search_rad + 1):
+                sx = int(round(float(base_pt[0] + normal[0] * d)))
+                sy = int(round(float(base_pt[1] + normal[1] * d)))
+                if 0 <= sx < img_w and 0 <= sy < img_h:
+                    val = float(grad_mag[sy, sx])
+                    if val > best_val:
+                        best_val = val
+                        best_pt = (float(sx), float(sy))
+            if best_pt is not None and best_val >= grad_thresh:
+                pts_fit.append(best_pt)
+
+        if len(pts_fit) < 10:
+            fitted_lines.append(None)
+            continue
+        vx, vy, x0, y0 = cv2.fitLine(np.asarray(pts_fit, dtype=np.float32), cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
+        fitted_lines.append((float(x0 - vx * 500.0), float(y0 - vy * 500.0), float(x0 + vx * 500.0), float(y0 + vy * 500.0)))
+
+    if all(ln is not None for ln in fitted_lines):
+        # Intersect consecutive lines (top, right, bottom, left) -> corners [TL, TR, BR, BL]
+        inter_pts: list[tuple[float, float] | None] = []
+        for i in range(4):
+            l_prev = fitted_lines[(i - 1) % 4]
+            l_curr = fitted_lines[i]
+            assert l_prev is not None and l_curr is not None
+            inter_pts.append(_line_intersection(l_prev, l_curr))
+        if all(pt is not None for pt in inter_pts):
+            cand = order_points(np.asarray(inter_pts, dtype=np.float32))
+            cand[:, 0] = np.clip(cand[:, 0], 0, img_w - 1)
+            cand[:, 1] = np.clip(cand[:, 1], 0, img_h - 1)
+            shifts = np.linalg.norm(cand - ordered, axis=1)
+            orig_area = max(1.0, float(cv2.contourArea(ordered)))
+            new_area = float(cv2.contourArea(cand))
+            if (
+                float(np.max(shifts)) <= 14.0
+                and cv2.isContourConvex(cand.astype(np.int32))
+                and new_area >= orig_area * 0.85
+                and _edge_gradient_support(grad_mag, cand) >= base_support - 0.02
+            ):
+                return _refine_corners_subpix(gray, cand)
+
+    return _refine_corners_subpix(gray, ordered)
+
+
 def _auto_canny(gray: np.ndarray, sigma: float = 0.33) -> np.ndarray:
     """Compute Canny edges using image median intensity."""
     med = float(np.median(gray))
@@ -589,16 +660,17 @@ def detect_document_corners(
     gx = cv2.Sobel(blurred_for_grad, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(blurred_for_grad, cv2.CV_32F, 0, 1, ksize=3)
     grad_mag = cv2.magnitude(gx, gy)
-
     close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
-    enhanced_gray = clahe.apply(gray_for_edges)
-    bilateral = cv2.bilateralFilter(enhanced_gray, d=9, sigmaColor=65, sigmaSpace=65)
-    edges_canny = _auto_canny(bilateral)
-    edges_canny = cv2.morphologyEx(edges_canny, cv2.MORPH_CLOSE, close_kernel, iterations=2)
-    edges_canny = cv2.dilate(edges_canny, np.ones((3, 3), np.uint8), iterations=1)
 
-    # Tier 1: DocAligner (lcnet100 ONNX heatmap regression) — raw pass, 3-pt completion, then padded pass.
+    def _compute_edges_canny() -> np.ndarray:
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+        enhanced_gray = clahe.apply(gray_for_edges)
+        bilateral = cv2.bilateralFilter(enhanced_gray, d=9, sigmaColor=65, sigmaSpace=65)
+        e = _auto_canny(bilateral)
+        e = cv2.morphologyEx(e, cv2.MORPH_CLOSE, close_kernel, iterations=2)
+        return cv2.dilate(e, np.ones((3, 3), np.uint8), iterations=1)
+
+    # Tier 1: DocAligner (lcnet100 ONNX) — run fast raw pass first; only run padded pass if needed.
     if use_deep_learning:
         dl_model = _get_docaligner_model()
         if dl_model is not None:
@@ -613,36 +685,57 @@ def detect_document_corners(
                         if comp is not None:
                             dl_candidates.append((comp, "DocAligner (lcnet100 + 3-pt)"))
 
-                # Padded pass helps close-up / edge-touching pages where corners lie near image borders.
-                pad_px = max(24, int(round(max(work_h, work_w) * 0.14)))
-                padded_work = cv2.copyMakeBorder(
-                    work_for_edges, pad_px, pad_px, pad_px, pad_px, cv2.BORDER_CONSTANT, value=(36, 36, 36)
-                )
-                dl_pad = dl_model(padded_work)  # type: ignore[operator]
-                if isinstance(dl_pad, np.ndarray):
-                    if dl_pad.shape == (4, 2):
-                        dl_candidates.append((dl_pad - float(pad_px), "DocAligner (lcnet100 + Padded)"))
-                    elif dl_pad.shape == (3, 2):
-                        comp_p = _complete_3pt_quad(dl_pad - float(pad_px), work_w, work_h)
-                        if comp_p is not None:
-                            dl_candidates.append((comp_p, "DocAligner (lcnet100 + Padded 3-pt)"))
+                def _score_dl_candidates(
+                    candidates: list[tuple[np.ndarray, str]],
+                    current_best: tuple[float, float, np.ndarray, str, float] | None,
+                ) -> tuple[float, float, np.ndarray, str, float] | None:
+                    for cand_poly, cand_strat in candidates:
+                        dl_conf, dl_area, dl_ordered, dl_ok = _validate_docaligner_quad(
+                            cand_poly, work_w, work_h, grad_mag
+                        )
+                        if not dl_ok:
+                            continue
+                        ext_ratio = _exterior_edge_ratio(grad_mag, dl_ordered)
+                        if dl_area < 0.50 and ext_ratio > 0.35:
+                            continue
+                        cand_score = dl_conf + 0.45 * dl_area - 0.50 * ext_ratio
+                        if current_best is None:
+                            current_best = (dl_conf, dl_area, dl_ordered, cand_strat, ext_ratio)
+                        else:
+                            best_score_val = current_best[0] + 0.45 * current_best[1] - 0.50 * current_best[4]
+                            if cand_score > best_score_val:
+                                current_best = (dl_conf, dl_area, dl_ordered, cand_strat, ext_ratio)
+                    return current_best
 
-                best_dl: tuple[float, float, np.ndarray, str] | None = None
-                for cand_poly, cand_strat in dl_candidates:
-                    dl_conf, dl_area, dl_ordered, dl_ok = _validate_docaligner_quad(
-                        cand_poly, work_w, work_h, grad_mag
+                best_dl = _score_dl_candidates(dl_candidates, None)
+
+                # Run padded pass if raw pass missed, is borderline, touches frame borders, or leaves exterior text out.
+                if (
+                    best_dl is None
+                    or best_dl[0] < 0.80
+                    or (best_dl[1] < 0.78 and _touches_border_count(best_dl[2], work_w, work_h) >= 1)
+                    or (best_dl[1] < 0.55 and best_dl[4] > 0.08)
+                ):
+                    pad_px = max(24, int(round(max(work_h, work_w) * 0.14)))
+                    padded_work = cv2.copyMakeBorder(
+                        work_for_edges, pad_px, pad_px, pad_px, pad_px, cv2.BORDER_CONSTANT, value=(36, 36, 36)
                     )
-                    if not dl_ok:
-                        continue
-                    # Reject small interior DL boxes when substantial document text/edges lie outside.
-                    if dl_area < 0.50 and _exterior_edge_ratio(grad_mag, dl_ordered) > 0.35:
-                        continue
-                    if best_dl is None or (dl_conf + 0.25 * dl_area) > (best_dl[0] + 0.25 * best_dl[1]):
-                        best_dl = (dl_conf, dl_area, dl_ordered, cand_strat)
+                    dl_pad = dl_model(padded_work)  # type: ignore[operator]
+                    pad_candidates: list[tuple[np.ndarray, str]] = []
+                    if isinstance(dl_pad, np.ndarray):
+                        if dl_pad.shape == (4, 2):
+                            pad_candidates.append((dl_pad - float(pad_px), "DocAligner (lcnet100 + Padded)"))
+                        elif dl_pad.shape == (3, 2):
+                            comp_p = _complete_3pt_quad(dl_pad - float(pad_px), work_w, work_h)
+                            if comp_p is not None:
+                                pad_candidates.append((comp_p, "DocAligner (lcnet100 + Padded 3-pt)"))
+
+                    best_dl = _score_dl_candidates(pad_candidates, best_dl)
 
                 if best_dl is not None:
-                    dl_conf, dl_area, dl_ordered, dl_strat = best_dl
-                    orig_corners = order_points(dl_ordered / scale)
+                    dl_conf, dl_area, dl_ordered, dl_strat, _ = best_dl
+                    snapped = _snap_quad_edges_to_gradients(grad_mag, blurred_for_grad, dl_ordered, work_w, work_h)
+                    orig_corners = order_points(snapped / scale)
                     orig_corners[:, 0] = np.clip(orig_corners[:, 0], 0, orig_w - 1)
                     orig_corners[:, 1] = np.clip(orig_corners[:, 1], 0, orig_h - 1)
                     return DetectionResult(
@@ -653,11 +746,13 @@ def detect_document_corners(
                         area_ratio=round(dl_area, 3),
                         message=f"Đã phát hiện tài liệu ({dl_strat}, độ tin cậy {dl_conf * 100:.0f}%).",
                         warnings=[],
-                        debug_edges=edges_canny if return_debug else None,
+                        debug_edges=_compute_edges_canny() if return_debug else None,
                         debug_overlay=_draw_debug_overlay(bgr, orig_corners, True) if return_debug else None,
                     )
             except Exception:
                 pass
+
+    edges_canny = _compute_edges_canny()
 
     # Tier 2: Multi-strategy OpenCV cascade fallback
     all_candidates: list[tuple[float, float, np.ndarray, str]] = []
@@ -731,33 +826,102 @@ def detect_document_corners(
     # Strategy 6: Hough line intersection (handles occluded corners or broken Canny edges)
     all_candidates.extend(_fit_quad_from_hough_lines(fused_edges, work_w, work_h, grad_mag))
 
-    # Close-up full-page safeguard: if the photo already fills the frame with bright paper & text
-    # and no strong full-document boundary was found, keep the full page instead of cropping an interior table.
+    # Close-up / open-book full-page safeguard: if most borders & interior show bright paper with sharp text
+    # and no full-document closed polygon was found, keep the main page (trimming any dark book-spine gutter/edge).
     best_cand = max(all_candidates, key=lambda item: item[0]) if all_candidates else None
-    border_luma = np.concatenate([
-        gray[:border_strip, :].ravel(),
-        gray[-border_strip:, :].ravel(),
-        gray[:, :border_strip].ravel(),
-        gray[:, -border_strip:].ravel(),
-    ])
+    border_edges = (
+        gray[:border_strip, :],
+        gray[-border_strip:, :],
+        gray[:, :border_strip],
+        gray[:, -border_strip:],
+    )
+    border_medians = [float(np.median(edge)) for edge in border_edges]
+    pooled_border_median = float(np.median(np.concatenate([edge.ravel() for edge in border_edges])))
+    bright_border_count = sum(med >= 140.0 for med in border_medians)
     is_closeup_paper = (
-        float(np.median(border_luma)) >= 135.0
+        (pooled_border_median >= 135.0 or bright_border_count >= 2)
+        and float(np.percentile(gray, 70)) >= 145.0
         and float(np.std(gray)) >= 16.0
-        and float(np.percentile(grad_mag, 90)) >= 30.0
+        and float(np.percentile(grad_mag, 90)) >= 28.0
     )
     if is_closeup_paper and (best_cand is None or (best_cand[1] < 0.45 and best_cand[0] < 0.65)):
-        full_corners = default_inset_corners(orig_w, orig_h, margin_ratio=0.008)
+        body_luma = float(np.percentile(gray, 75))
+        k_c = max(5, (work_w // 60) | 1)
+        col_mean = np.convolve(np.mean(gray, axis=0), np.ones(k_c) / k_c, mode="same")
+        x0 = max(2, int(round(work_w * 0.008)))
+        x1 = work_w - 1 - x0
+        y0 = max(2, int(round(work_h * 0.008)))
+        y1 = work_h - 1 - y0
+
+        # Trim past a left book-spine dark valley or dark left desk margin if clearly present.
+        left_lim = max(x0 + 1, int(round(work_w * 0.32)))
+        left_slice = col_mean[int(round(work_w * 0.04)) : left_lim]
+        if left_slice.size > 0 and float(np.min(left_slice)) < min(115.0, 0.58 * body_luma):
+            valley_x = int(round(work_w * 0.04)) + int(np.argmin(left_slice))
+            post = np.where(col_mean[valley_x : int(round(work_w * 0.45))] >= 0.72 * body_luma)[0]
+            if post.size > 0:
+                x0 = max(x0, valley_x + int(post[0]))
+        elif float(col_mean[0]) < 0.60 * body_luma:
+            post = np.where(col_mean[: int(round(work_w * 0.30))] >= 0.72 * body_luma)[0]
+            if post.size > 0:
+                x0 = max(x0, int(post[0]))
+
+        # Trim past a right book-spine dark valley or dark right desk margin if clearly present.
+        right_start = int(round(work_w * 0.68))
+        right_slice = col_mean[right_start : int(round(work_w * 0.96))]
+        if right_slice.size > 0 and float(np.min(right_slice)) < min(115.0, 0.58 * body_luma):
+            valley_x = right_start + int(np.argmin(right_slice))
+            pre = np.where(col_mean[int(round(work_w * 0.55)) : valley_x] >= 0.72 * body_luma)[0]
+            if pre.size > 0:
+                x1 = min(x1, int(round(work_w * 0.55)) + int(pre[-1]))
+        elif float(col_mean[-1]) < 0.65 * body_luma:
+            pre = np.where(col_mean[int(round(work_w * 0.68)) :] >= 0.72 * body_luma)[0]
+            if pre.size > 0:
+                x1 = min(x1, int(round(work_w * 0.68)) + int(pre[-1]))
+
+        if ((x1 - x0) * (y1 - y0)) / max(1.0, float(work_w * work_h)) >= 0.50:
+            closeup_work = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float32)
+            full_corners = order_points(closeup_work / scale)
+            full_corners[:, 0] = np.clip(full_corners[:, 0], 0, orig_w - 1)
+            full_corners[:, 1] = np.clip(full_corners[:, 1], 0, orig_h - 1)
+            area_r = float((x1 - x0) * (y1 - y0)) / max(1.0, float(work_w * work_h))
+        else:
+            full_corners = default_inset_corners(orig_w, orig_h, margin_ratio=0.008)
+            area_r = 0.968
+
         return DetectionResult(
             found=True,
             corners=full_corners,
-            confidence=0.74,
+            confidence=0.76,
             strategy="Full-Page Close-up",
-            area_ratio=0.968,
-            message="Tài liệu chụp cận toàn trang — giữ nguyên toàn bộ khung trang để tránh cắt mất chữ.",
+            area_ratio=round(area_r, 3),
+            message="Tài liệu chụp cận toàn trang — tự động căn khung theo mép trang giấy chính.",
             warnings=[],
             debug_edges=edges_canny if return_debug else None,
             debug_overlay=_draw_debug_overlay(bgr, full_corners, True) if return_debug else None,
         )
+
+    filtered_candidates: list[tuple[float, float, np.ndarray, str]] = []
+    for cand_item in all_candidates:
+        c_quad = cand_item[2]
+        m_in = np.zeros((work_h, work_w), dtype=np.uint8)
+        cv2.fillPoly(m_in, [np.round(c_quad).astype(np.int32)], 255)
+        m_er = cv2.erode(m_in, np.ones((11, 11), np.uint8), iterations=1)
+        m_dil = cv2.dilate(m_in, np.ones((19, 19), np.uint8), iterations=1)
+        m_out = cv2.subtract(m_dil, cv2.dilate(m_in, np.ones((5, 5), np.uint8)))
+        in_pts, out_pts = m_er > 0, m_out > 0
+        if in_pts.any() and out_pts.any():
+            med_diff = abs(float(np.median(gray_for_edges[in_pts])) - float(np.median(gray_for_edges[out_pts])))
+            color_diff = float(
+                np.linalg.norm(
+                    np.median(work_for_edges[in_pts], axis=0) - np.median(work_for_edges[out_pts], axis=0)
+                )
+            )
+            ink_frac = float(np.mean(grad_mag[in_pts] >= 55.0))
+            if (med_diff < 22.0 and ink_frac < 0.035) or (med_diff < 8.0 and color_diff < 12.0):
+                continue
+        filtered_candidates.append(cand_item)
+    all_candidates = filtered_candidates
 
     if not all_candidates:
         fallback = default_inset_corners(orig_w, orig_h)
@@ -777,7 +941,7 @@ def detect_document_corners(
         )
 
     best_score, best_area_ratio, best_quad_work, best_strategy = max(all_candidates, key=lambda item: item[0])
-    refined_work = _refine_corners_subpix(blurred_for_grad, best_quad_work)
+    refined_work = _snap_quad_edges_to_gradients(grad_mag, blurred_for_grad, best_quad_work, work_w, work_h)
     orig_corners = order_points(refined_work / scale)
     orig_corners[:, 0] = np.clip(orig_corners[:, 0], 0, orig_w - 1)
     orig_corners[:, 1] = np.clip(orig_corners[:, 1], 0, orig_h - 1)
@@ -801,6 +965,65 @@ def detect_document_corners(
     )
 
 
+def _estimate_perspective_aspect_dims(
+    rect: np.ndarray,
+    img_w: int,
+    img_h: int,
+) -> tuple[int, int]:
+    """Recover upright document (width, height) accounting for steep keystone foreshortening (White/Zhang)."""
+    tl, tr, br, bl = rect
+    w_bot = float(np.linalg.norm(br - bl))
+    w_top = float(np.linalg.norm(tr - tl))
+    h_right = float(np.linalg.norm(tr - br))
+    h_left = float(np.linalg.norm(tl - bl))
+
+    raw_w = max(1.0, max(w_bot, w_top))
+    raw_h = max(1.0, max(h_right, h_left))
+
+    # Only compensate foreshortening when perspective keystone asymmetry is noticeable.
+    w_sym = min(w_top, w_bot) / max(1.0, max(w_top, w_bot))
+    h_sym = min(h_left, h_right) / max(1.0, max(h_left, h_right))
+    if min(w_sym, h_sym) >= 0.90:
+        return int(round(raw_w)), int(round(raw_h))
+
+    # Camera principal point estimate at image center; homogeneous corners (u - cx, v - cy, 1).
+    # Zhang & He (2007) convention: m1=TL, m2=TR (width edge), m3=BL (height edge), m4=BR (opposite diagonal).
+    u0, v0 = img_w * 0.5, img_h * 0.5
+    m1 = np.array([float(tl[0] - u0), float(tl[1] - v0), 1.0], dtype=np.float64)
+    m2 = np.array([float(tr[0] - u0), float(tr[1] - v0), 1.0], dtype=np.float64)
+    m3 = np.array([float(bl[0] - u0), float(bl[1] - v0), 1.0], dtype=np.float64)
+    m4 = np.array([float(br[0] - u0), float(br[1] - v0), 1.0], dtype=np.float64)
+
+    try:
+        k2 = float(np.dot(np.cross(m1, m4), m3) / (np.dot(np.cross(m2, m4), m3) + 1e-9))
+        k3 = float(np.dot(np.cross(m1, m4), m2) / (np.dot(np.cross(m3, m4), m2) + 1e-9))
+
+        n2 = k2 * m2 - m1
+        n3 = k3 * m3 - m1
+
+        denom_f = -(n2[0] * n3[0] + n2[1] * n3[1])
+        f_sq = float(max(img_w, img_h) * 1.05) ** 2
+        if abs(n2[2] * n3[2]) > 1e-8:
+            solved_f_sq = denom_f / (n2[2] * n3[2])
+            if 100.0 <= solved_f_sq <= float(max(img_w, img_h) * 8) ** 2:
+                f_sq = solved_f_sq
+        ratio_sq = (
+            (n2[0] ** 2 + n2[1] ** 2 + f_sq * (n2[2] ** 2))
+            / max(1e-9, n3[0] ** 2 + n3[1] ** 2 + f_sq * (n3[2] ** 2))
+        )
+        if ratio_sq > 0.0:
+            est_wh = float(np.sqrt(ratio_sq))  # width / height
+            raw_wh = raw_w / raw_h
+            est_wh = float(np.clip(est_wh, raw_wh * 0.50, raw_wh * 1.80))
+            if est_wh < 1.0:
+                return int(round(raw_h * est_wh)), int(round(raw_h))
+            return int(round(raw_w)), int(round(raw_w / est_wh))
+    except Exception:
+        pass
+
+    return int(round(raw_w)), int(round(raw_h))
+
+
 def four_point_transform(bgr: np.ndarray, corners: np.ndarray) -> np.ndarray:
     """Warp a 4-corner quadrilateral region of an image into a top-down rectangle."""
     if bgr is None or bgr.size == 0:
@@ -814,15 +1037,7 @@ def four_point_transform(bgr: np.ndarray, corners: np.ndarray) -> np.ndarray:
         )
 
     rect = order_points(pts)
-    tl, tr, br, bl = rect
-
-    width_bottom = float(np.linalg.norm(br - bl))
-    width_top = float(np.linalg.norm(tr - tl))
-    max_width = max(int(round(width_bottom)), int(round(width_top)))
-
-    height_right = float(np.linalg.norm(tr - br))
-    height_left = float(np.linalg.norm(tl - bl))
-    max_height = max(int(round(height_right)), int(round(height_left)))
+    max_width, max_height = _estimate_perspective_aspect_dims(rect, bgr.shape[1], bgr.shape[0])
 
     if max_width < 20 or max_height < 20:
         raise DocumentNotFoundError(

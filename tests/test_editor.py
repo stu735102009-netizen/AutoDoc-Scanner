@@ -12,6 +12,7 @@ from scanner.editor import (
     apply_edit_pipeline,
     apply_scan_mode,
     crop_margins_percent,
+    dewarp_wrinkled_document,
     estimate_skew_angle,
     rotate_90,
     rotate_angle,
@@ -79,3 +80,26 @@ def test_apply_edit_pipeline() -> None:
     out = apply_edit_pipeline(page, cfg)
     assert out.ndim == 3 and out.shape[2] == 3
     assert out.shape[1] > out.shape[0]  # rotated 90 deg from portrait to landscape
+
+
+def test_dewarp_wrinkled_document_straightens_wavy_lines() -> None:
+    page = make_synthetic_page(900, 1200)
+    h, w = page.shape[:2]
+    # Simulate physical paper wrinkle wave along y + 3D page arch
+    grid_x, grid_y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    wave = 14.0 * np.sin(2.0 * np.pi * grid_x / float(w) * 1.5) * np.sin(np.pi * grid_y / float(h))
+    wrinkled = cv2.remap(page, grid_x, np.clip(grid_y - wave, 0, h - 1), cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+    # 1) Fine local text-baseline flattening recovers pixel geometry closely
+    fine_flat = dewarp_wrinkled_document(wrinkled, use_ai=False)
+    assert fine_flat.shape == page.shape
+    diff_before = float(np.mean(np.abs(wrinkled[160:700].astype(np.float32) - page[160:700].astype(np.float32))))
+    diff_after = float(np.mean(np.abs(fine_flat[160:700].astype(np.float32) - page[160:700].astype(np.float32))))
+    assert diff_after < diff_before * 0.75
+
+    # 2) AI UVDoc + fine cascade + shadow removal preserves shape, cleans white floor, and straightens 3D curves
+    arch = 32.0 * np.sin(np.pi * grid_x / float(w)) * (0.5 + 0.5 * np.sin(np.pi * grid_y / float(h))) + wave
+    curved = cv2.remap(page, grid_x, np.clip(grid_y - arch, 0, h - 1), cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    enhanced = apply_edit_pipeline(curved, EditConfig(scan_mode="enhance_color", flatten_wrinkles=True, sharpness=0.35))
+    assert enhanced.shape == page.shape
+    assert float(np.percentile(enhanced, 85)) >= 245.0
